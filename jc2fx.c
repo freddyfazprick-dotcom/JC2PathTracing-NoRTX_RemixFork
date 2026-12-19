@@ -1202,8 +1202,15 @@ static void window_fix(IDXGISwapChain *sc)
         }
     }
     if (cfg.lockMouse) {
-        BOOL front = GetForegroundWindow() == hwnd && !IsIconic(hwnd);
-        if (front) { RECT w; GetWindowRect(hwnd, &w); ClipCursor(&w); clipped = TRUE; }
+        HWND top = GetAncestor(hwnd, GA_ROOT);                    /* the swap chain may draw into a child window */
+        BOOL front = (GetForegroundWindow() == top || GetForegroundWindow() == hwnd) && !IsIconic(top);
+        if (front) {
+            RECT r; GetClientRect(hwnd, &r);                        /* the picture only, not title bar or borders */
+            POINT a = { r.left, r.top }, b = { r.right, r.bottom }; ClientToScreen(hwnd, &a); ClientToScreen(hwnd, &b);
+            RECT w = { a.x, a.y, b.x, b.y }, lim = mi.rcWork, clip;    /* rcWork: the monitor minus the taskbar */
+            if (!IntersectRect(&clip, &w, &lim)) clip = w;
+            ClipCursor(&clip); clipped = TRUE;
+        }
         else if (clipped) { ClipCursor(NULL); clipped = FALSE; }               /* alt-tab: the mouse is free again */
     }
 }
@@ -1535,7 +1542,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.18 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.19 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
