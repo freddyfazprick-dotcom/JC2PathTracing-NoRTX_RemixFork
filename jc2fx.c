@@ -247,8 +247,8 @@ static const char *hook_method(void **vt, size_t idx, int slot, void *hook)
 
 typedef struct { ID3D10Texture2D *tex; IUnknown *id; DXGI_FORMAT dsv, srv; UINT w, h; unsigned draws, lastDraws; } DepthTex;
 static DepthTex g_depths[32]; static int g_ndepth;
-static __thread ID3D10Texture2D *g_curDepth;   /* per thread: the game draws on its own render thread */
-static __thread IUnknown *g_curId;               /* COM identity of the bound depth buffer (resolved once per bind) */
+static ID3D10Texture2D *volatile g_curDepth;   /* device state is shared by all threads: JC2 binds on one thread and draws on seven */
+static IUnknown *volatile g_curId;              /* COM identity of the bound depth buffer (resolved once per bind) */
 static unsigned g_bestDraws;          /* most draws seen on the locked depth buffer before a clear this frame */
 static ID3D10Texture2D *g_lockTex;     /* the scene depth buffer, chosen once and kept (no frame-to-frame switching) */
 static ID3D10Texture2D *g_candTex; static int g_candFrames, g_switchFrames;
@@ -398,7 +398,7 @@ static PFN_CreatePS o_CreatePS;
 enum { PSK_POM = 1, PSK_BUMP = 2, PSK_GGX = 4 };
 static struct { void *volatile ps; volatile int kind; } g_psk[4096];
 static volatile LONG g_psCreated, g_psPom, g_psBump, g_psGgx;
-static __thread int t_curKind;
+static volatile int t_curKind;   /* the bound pixel shader is device state, shared by all threads */
 static volatile LONG g_pomDraws, g_bumpDraws, g_ggxDraws, g_fmtBC1, g_fmtBC3, g_fmtOther, g_fmtNone, g_probe;
 static int ps_kind_of(const void *code, SIZE_T len)
 {
@@ -512,7 +512,7 @@ static PFN_BufMap o_BufMap; static PFN_BufUnmap o_BufUnmap;
 #define CB_SLOTS 4096
 typedef struct { ID3D10Buffer *buf; UINT size; void *mapped; float data[128]; } CBShadow;
 static CBShadow *g_cbs;                        /* open-addressing hash table keyed by buffer pointer */
-static __thread ID3D10Buffer *g_vsCB1, *g_psCB0;
+static ID3D10Buffer *volatile g_vsCB1, *volatile g_psCB0;   /* device state, shared by all threads */
 
 static CBShadow *cb_find(ID3D10Buffer *b, BOOL insert)
 {
@@ -1408,7 +1408,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.10 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.11 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
