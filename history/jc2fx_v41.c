@@ -1,0 +1,866 @@
+/*
+ * JC2FX v3 - an "ENB-style" graphics injector for Just Cause 2 (DirectX 10, 32-bit).
+ *
+ * Install as dxgi.dll next to JustCause2.exe. Forwards every DXGI call to the real system dxgi.dll, hooks the swap
+ * chain and the D3D10 device, captures the scene depth buffer, and runs its own passes before each frame is shown:
+ * screen-space ray-traced GI + AO (multi-bounce), glossy reflections, temporal accumulation, a-trous denoise,
+ * depth-aware composite, contrast-adaptive sharpening and a lens vignette.
+ *
+ * JC2FX.ini [JC2FX]: Mode (0 pass-through, 1 proof tint, 2 full remaster), GI, Reflections, Depth, Sharpen, Vignette,
+ * GIStrength, AOStrength, RayLength, Thickness, ReflStrength, DepthNear, FOV, TemporalMax, Debug
+ * (Debug: 0 off, 1 depth, 2 normals, 3 GI, 4 AO, 5 reflections).
+ *
+ * Every stage fails safe: anything that cannot initialise is logged to JC2FX.log and switched off.
+ * Written for this mod pack. License: MIT.
+ */
+#define COBJMACROS
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <initguid.h>
+#include <d3d10.h>
+#include <dxgi.h>
+#include <d3dcompiler.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <math.h>
+#include "jc2fx_effects.h"
+
+/* ================================================================== logging & config */
+static FILE *g_log;
+static char g_dir[MAX_PATH];
+static struct {
+    int mode, gi, refl, depth, debug;
+    float sharpen, vignette, giStrength, aoStrength, rayLength, thickness, reflStrength, nearPlane, fov, temporalMax;
+    float visibility, aerial, glare, adapt, night, chroma, shafts, contact;
+    int aa, deband, camLink, taa;
+} cfg;
+
+static void logf_(const char *fmt, ...)
+{
+    if (!g_log) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fprintf(g_log, "[%02d:%02d:%02d.%03d] ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
+    fputc('\n', g_log); fflush(g_log);
+}
+
+static float ini_float(const char *ini, const char *key, const char *def)
+{
+    char buf[64]; GetPrivateProfileStringA("JC2FX", key, def, buf, sizeof buf, ini); return (float)atof(buf);
+}
+
+static void load_config(void)
+{
+    char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%s\\JC2FX.ini", g_dir);
+    cfg.mode = GetPrivateProfileIntA("JC2FX", "Mode", 2, ini);
+    cfg.gi = GetPrivateProfileIntA("JC2FX", "GI", 1, ini);
+    cfg.refl = GetPrivateProfileIntA("JC2FX", "Reflections", 1, ini);
+    cfg.depth = GetPrivateProfileIntA("JC2FX", "Depth", 1, ini);
+    cfg.debug = GetPrivateProfileIntA("JC2FX", "Debug", 0, ini);
+    cfg.sharpen = ini_float(ini, "Sharpen", "0.6");
+    cfg.vignette = ini_float(ini, "Vignette", "0.0");
+    cfg.giStrength = ini_float(ini, "GIStrength", "0.9");
+    cfg.aoStrength = ini_float(ini, "AOStrength", "0.7");
+    cfg.rayLength = ini_float(ini, "RayLength", "6.0");
+    cfg.thickness = ini_float(ini, "Thickness", "0.6");
+    cfg.reflStrength = ini_float(ini, "ReflStrength", "0.6");
+    cfg.nearPlane = ini_float(ini, "DepthNear", "0.25");
+    cfg.fov = ini_float(ini, "FOV", "60");
+    cfg.temporalMax = ini_float(ini, "TemporalMax", "16");
+    cfg.visibility = ini_float(ini, "VisibilityKm", "60");
+    cfg.aerial = ini_float(ini, "AerialPerspective", "1.0");
+    cfg.glare = ini_float(ini, "EyeGlare", "1.0");
+    cfg.adapt = ini_float(ini, "EyeAdaptation", "0.35");
+    cfg.night = ini_float(ini, "NightVision", "1.0");
+    cfg.chroma = ini_float(ini, "ColourAdaptation", "0.5");
+    cfg.aa = GetPrivateProfileIntA("JC2FX", "AntiAliasing", 1, ini);
+    cfg.shafts = ini_float(ini, "SunShafts", "1.0");
+    cfg.deband = GetPrivateProfileIntA("JC2FX", "Deband", 1, ini);
+    cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
+    cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
+    cfg.contact = ini_float(ini, "ContactShadows", "0.6");
+    if (!cfg.depth) cfg.gi = cfg.refl = 0;
+    logf_("config: Mode=%d GI=%d Reflections=%d Depth=%d Sharpen=%.2f Vignette=%.2f GIStrength=%.2f AOStrength=%.2f "
+          "RayLength=%.1f Thickness=%.2f ReflStrength=%.2f DepthNear=%.2f FOV=%.1f TemporalMax=%.0f Debug=%d",
+          cfg.mode, cfg.gi, cfg.refl, cfg.depth, cfg.sharpen, cfg.vignette, cfg.giStrength, cfg.aoStrength, cfg.rayLength,
+          cfg.thickness, cfg.reflStrength, cfg.nearPlane, cfg.fov, cfg.temporalMax, cfg.debug);
+    logf_("physical: VisibilityKm=%.0f AerialPerspective=%.2f EyeGlare=%.2f EyeAdaptation=%.2f NightVision=%.2f ColourAdaptation=%.2f AntiAliasing=%d SunShafts=%.2f Deband=%d",
+          cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt, cfg.night, cfg.chroma, cfg.aa, cfg.shafts, cfg.deband);
+}
+
+/* ================================================================== real dxgi.dll + forwarded exports */
+static HMODULE g_real;
+#define FWD(name) void *p_##name;
+FWD(DXGID3D10CreateDevice) FWD(DXGID3D10CreateLayeredDevice) FWD(DXGID3D10GetLayeredDeviceSize)
+FWD(DXGID3D10RegisterLayers) FWD(DXGIDumpJournal) FWD(DXGIReportAdapterConfiguration)
+FWD(DXGIGetDebugInterface1) FWD(DXGIDeclareAdapterRemovalSupport)
+#define THUNK(name) __asm__(".globl _thunk_" #name "\n_thunk_" #name ":\n jmp *_p_" #name "\n");
+THUNK(DXGID3D10CreateDevice) THUNK(DXGID3D10CreateLayeredDevice) THUNK(DXGID3D10GetLayeredDeviceSize)
+THUNK(DXGID3D10RegisterLayers) THUNK(DXGIDumpJournal) THUNK(DXGIReportAdapterConfiguration)
+THUNK(DXGIGetDebugInterface1) THUNK(DXGIDeclareAdapterRemovalSupport)
+
+typedef HRESULT (WINAPI *PFN_CreateFactory)(REFIID, void **);
+typedef HRESULT (WINAPI *PFN_CreateFactory2)(UINT, REFIID, void **);
+static PFN_CreateFactory r_CreateDXGIFactory, r_CreateDXGIFactory1;
+static PFN_CreateFactory2 r_CreateDXGIFactory2;
+
+static BOOL load_real(void)
+{
+    if (g_real) return TRUE;
+    char path[MAX_PATH]; GetSystemDirectoryA(path, MAX_PATH); strcat(path, "\\dxgi.dll");
+    g_real = LoadLibraryA(path);
+    if (!g_real) { logf_("FATAL: could not load %s (error %lu)", path, GetLastError()); return FALSE; }
+#define RES(name) p_##name = (void *)GetProcAddress(g_real, #name);
+    RES(DXGID3D10CreateDevice) RES(DXGID3D10CreateLayeredDevice) RES(DXGID3D10GetLayeredDeviceSize)
+    RES(DXGID3D10RegisterLayers) RES(DXGIDumpJournal) RES(DXGIReportAdapterConfiguration)
+    RES(DXGIGetDebugInterface1) RES(DXGIDeclareAdapterRemovalSupport)
+    r_CreateDXGIFactory = (PFN_CreateFactory)GetProcAddress(g_real, "CreateDXGIFactory");
+    r_CreateDXGIFactory1 = (PFN_CreateFactory)GetProcAddress(g_real, "CreateDXGIFactory1");
+    r_CreateDXGIFactory2 = (PFN_CreateFactory2)GetProcAddress(g_real, "CreateDXGIFactory2");
+    logf_("loaded real %s", path);
+    return TRUE;
+}
+
+static void *patch_vtable(void *obj, size_t index, void *fn)
+{
+    void **vt = *(void ***)obj; DWORD old;
+    if (vt[index] == fn) return NULL;
+    void *orig = vt[index];
+    VirtualProtect(&vt[index], sizeof(void *), PAGE_EXECUTE_READWRITE, &old);
+    vt[index] = fn;
+    VirtualProtect(&vt[index], sizeof(void *), old, &old);
+    return orig;
+}
+#define VTIDX(T, m) (offsetof(T, m) / sizeof(void *))
+
+/* ================================================================== depth tracking */
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateTex2D)(ID3D10Device *, const D3D10_TEXTURE2D_DESC *, const D3D10_SUBRESOURCE_DATA *, ID3D10Texture2D **);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateDSV)(ID3D10Device *, ID3D10Resource *, const D3D10_DEPTH_STENCIL_VIEW_DESC *, ID3D10DepthStencilView **);
+typedef void (STDMETHODCALLTYPE *PFN_OMSetRT)(ID3D10Device *, UINT, ID3D10RenderTargetView *const *, ID3D10DepthStencilView *);
+typedef void (STDMETHODCALLTYPE *PFN_ClearDSV)(ID3D10Device *, ID3D10DepthStencilView *, UINT, FLOAT, UINT8);
+typedef void (STDMETHODCALLTYPE *PFN_DrawIndexed)(ID3D10Device *, UINT, UINT, INT);
+typedef void (STDMETHODCALLTYPE *PFN_Draw)(ID3D10Device *, UINT, UINT);
+static PFN_CreateTex2D o_CreateTex2D; static PFN_CreateDSV o_CreateDSV; static PFN_OMSetRT o_OMSetRT;
+static PFN_ClearDSV o_ClearDSV; static PFN_DrawIndexed o_DrawIndexed; static PFN_Draw o_Draw;
+
+typedef struct { ID3D10Texture2D *tex; DXGI_FORMAT dsv, srv; UINT w, h; unsigned draws, lastDraws; } DepthTex;
+static DepthTex g_depths[32]; static int g_ndepth;
+static ID3D10Texture2D *g_curDepth;
+static unsigned g_bestDraws;          /* most draws seen on the locked depth buffer before a clear this frame */
+static ID3D10Texture2D *g_lockTex;     /* the scene depth buffer, chosen once and kept (no frame-to-frame switching) */
+static ID3D10Texture2D *g_candTex; static int g_candFrames, g_switchFrames;
+static BOOL g_inFx;
+static UINT g_bbW, g_bbH;
+static BOOL g_snapValid;
+static unsigned long long g_frameNo;   /* frames presented (engine data link bookkeeping) */
+
+static DepthTex *find_depth(ID3D10Resource *r)
+{
+    for (int i = 0; i < g_ndepth; i++) if ((ID3D10Resource *)g_depths[i].tex == r) return &g_depths[i];
+    return NULL;
+}
+static DepthTex *main_depth(void)
+{
+    DepthTex *best = NULL;
+    for (int i = 0; i < g_ndepth; i++) if (g_depths[i].w == g_bbW && g_depths[i].h == g_bbH) best = &g_depths[i];
+    return best;
+}
+
+static void forget_texture(ID3D10Texture2D *t)
+{
+    /* a new texture can reuse the address of a freed depth buffer: drop the stale record */
+    for (int i = 0; i < g_ndepth; i++)
+        if (g_depths[i].tex == t) { memmove(&g_depths[i], &g_depths[i + 1], (g_ndepth - i - 1) * sizeof g_depths[0]); g_ndepth--; i--; }
+}
+
+static HRESULT STDMETHODCALLTYPE h_CreateTex2D_inner(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out);
+static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
+{
+    int before = g_ndepth;
+    HRESULT hr = h_CreateTex2D_inner(dev, d, init, out);
+    if (SUCCEEDED(hr) && out && *out && g_ndepth == before) forget_texture(*out);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE h_CreateTex2D_inner(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
+{
+    if (!cfg.depth || g_inFx || !d || !out || !(d->BindFlags & D3D10_BIND_DEPTH_STENCIL) || d->SampleDesc.Count > 1 || d->ArraySize != 1)
+        return o_CreateTex2D(dev, d, init, out);
+    if (g_ndepth >= 32) { memmove(&g_depths[0], &g_depths[1], 31 * sizeof g_depths[0]); g_ndepth = 31; }   /* drop the oldest */
+    D3D10_TEXTURE2D_DESC m = *d; DXGI_FORMAT dsv, srv;
+    switch (d->Format) {
+        case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS:
+            m.Format = DXGI_FORMAT_R24G8_TYPELESS; dsv = DXGI_FORMAT_D24_UNORM_S8_UINT; srv = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; break;
+        case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS:
+            m.Format = DXGI_FORMAT_R32_TYPELESS; dsv = DXGI_FORMAT_D32_FLOAT; srv = DXGI_FORMAT_R32_FLOAT; break;
+        case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS:
+            m.Format = DXGI_FORMAT_R16_TYPELESS; dsv = DXGI_FORMAT_D16_UNORM; srv = DXGI_FORMAT_R16_UNORM; break;
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32G8X24_TYPELESS:
+            m.Format = DXGI_FORMAT_R32G8X24_TYPELESS; dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT; srv = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS; break;
+        default: return o_CreateTex2D(dev, d, init, out);
+    }
+    m.BindFlags |= D3D10_BIND_SHADER_RESOURCE;
+    HRESULT hr = o_CreateTex2D(dev, &m, init, out);
+    if (FAILED(hr)) {
+        logf_("depth %ux%u fmt %d: readable variant refused (0x%08lx), using original", d->Width, d->Height, d->Format, hr);
+        return o_CreateTex2D(dev, d, init, out);
+    }
+    forget_texture(*out);
+    DepthTex *e = &g_depths[g_ndepth++]; memset(e, 0, sizeof *e);
+    e->tex = *out; e->dsv = dsv; e->srv = srv; e->w = d->Width; e->h = d->Height;
+    logf_("depth texture %ux%u fmt %d made readable (#%d)", d->Width, d->Height, d->Format, g_ndepth);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE h_CreateDSV(ID3D10Device *dev, ID3D10Resource *r, const D3D10_DEPTH_STENCIL_VIEW_DESC *d, ID3D10DepthStencilView **out)
+{
+    DepthTex *e = find_depth(r);
+    if (e && (!d || d->Format == DXGI_FORMAT_UNKNOWN || d->Format == DXGI_FORMAT_R24G8_TYPELESS || d->Format == DXGI_FORMAT_R32_TYPELESS ||
+              d->Format == DXGI_FORMAT_R16_TYPELESS || d->Format == DXGI_FORMAT_R32G8X24_TYPELESS)) {
+        D3D10_DEPTH_STENCIL_VIEW_DESC v; memset(&v, 0, sizeof v);
+        if (d) v = *d; else { v.ViewDimension = D3D10_DSV_DIMENSION_TEXTURE2D; v.Texture2D.MipSlice = 0; }
+        v.Format = e->dsv;
+        return o_CreateDSV(dev, r, &v, out);
+    }
+    return o_CreateDSV(dev, r, d, out);
+}
+
+static ID3D10Texture2D *dsv_texture(ID3D10DepthStencilView *v)
+{
+    if (!v) return NULL;
+    ID3D10Resource *r = NULL; ID3D10DepthStencilView_GetResource(v, &r);
+    if (r) ID3D10Resource_Release(r);
+    return (ID3D10Texture2D *)r;
+}
+
+static void STDMETHODCALLTYPE h_OMSetRT(ID3D10Device *dev, UINT n, ID3D10RenderTargetView *const *rtv, ID3D10DepthStencilView *dsv)
+{
+    if (!g_inFx) g_curDepth = dsv_texture(dsv);
+    o_OMSetRT(dev, n, rtv, dsv);
+}
+static void try_capture(void);
+static void count_draw(void)
+{
+    if (!g_inFx && g_curDepth) {
+        DepthTex *e = find_depth((ID3D10Resource *)g_curDepth);
+        if (e) { e->draws++; if (cfg.camLink && e->tex == g_lockTex) try_capture(); }
+    }
+}
+static void STDMETHODCALLTYPE h_DrawIndexed(ID3D10Device *dev, UINT c, UINT s, INT b) { count_draw(); o_DrawIndexed(dev, c, s, b); }
+static void STDMETHODCALLTYPE h_Draw(ID3D10Device *dev, UINT c, UINT s) { count_draw(); o_Draw(dev, c, s); }
+
+
+/* ================================================================== engine data link
+ * JC2 keeps its camera and sun in its own constant buffers. JC2FX keeps a CPU copy of every small constant buffer the
+ * game writes (Map/Unmap, UpdateSubresource), tracks which ones are bound, and during scene draws derives the camera:
+ *   object vertex shaders get WVP (cb1[0..3]) and World (cb1[4..7]), so ViewProj = World^-1 * WVP.
+ * A JC2 camera matrix is recognisable: reversed infinite projection -> its z column is (0, 0, 0, near). Anything else is
+ * rejected, so a wrong buffer can never be used. The pixel-shader globals (cb0) give the sun direction and colour. */
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateBuffer)(ID3D10Device *, const D3D10_BUFFER_DESC *, const D3D10_SUBRESOURCE_DATA *, ID3D10Buffer **);
+typedef void (STDMETHODCALLTYPE *PFN_SetCB)(ID3D10Device *, UINT, UINT, ID3D10Buffer *const *);
+typedef void (STDMETHODCALLTYPE *PFN_UpdateSub)(ID3D10Device *, ID3D10Resource *, UINT, const D3D10_BOX *, const void *, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_BufMap)(ID3D10Buffer *, D3D10_MAP, UINT, void **);
+typedef void (STDMETHODCALLTYPE *PFN_BufUnmap)(ID3D10Buffer *);
+static PFN_CreateBuffer o_CreateBuffer; static PFN_SetCB o_VSSetCB, o_PSSetCB; static PFN_UpdateSub o_UpdateSub;
+static PFN_BufMap o_BufMap; static PFN_BufUnmap o_BufUnmap;
+
+#define CB_SLOTS 4096
+typedef struct { ID3D10Buffer *buf; UINT size; void *mapped; float data[128]; } CBShadow;
+static CBShadow *g_cbs;                        /* open-addressing hash table keyed by buffer pointer */
+static ID3D10Buffer *g_vsCB1, *g_psCB0;
+
+static CBShadow *cb_find(ID3D10Buffer *b, BOOL insert)
+{
+    if (!g_cbs || !b) return NULL;
+    unsigned h = ((unsigned)(uintptr_t)b >> 4) * 2654435761u;
+    for (unsigned i = 0; i < 64; i++) {
+        CBShadow *e = &g_cbs[(h + i) & (CB_SLOTS - 1)];
+        if (e->buf == b) return e;
+        if (!e->buf) { if (!insert) return NULL; e->buf = b; return e; }
+    }
+    return NULL;
+}
+
+static HRESULT STDMETHODCALLTYPE h_BufMap(ID3D10Buffer *b, D3D10_MAP t, UINT f, void **pp)
+{
+    HRESULT hr = o_BufMap(b, t, f, pp);
+    if (SUCCEEDED(hr) && pp && (t == D3D10_MAP_WRITE_DISCARD || t == D3D10_MAP_WRITE || t == D3D10_MAP_READ_WRITE)) {
+        CBShadow *e = cb_find(b, FALSE); if (e) e->mapped = *pp;
+    }
+    return hr;
+}
+static void STDMETHODCALLTYPE h_BufUnmap(ID3D10Buffer *b)
+{
+    CBShadow *e = cb_find(b, FALSE);
+    if (e && e->mapped) { memcpy(e->data, e->mapped, e->size < 512 ? e->size : 512); e->mapped = NULL; }
+    o_BufUnmap(b);
+}
+static HRESULT STDMETHODCALLTYPE h_CreateBuffer(ID3D10Device *dev, const D3D10_BUFFER_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Buffer **out)
+{
+    HRESULT hr = o_CreateBuffer(dev, d, init, out);
+    if (SUCCEEDED(hr) && out && *out && d) {
+        if (!g_cbs) g_cbs = (CBShadow *)calloc(CB_SLOTS, sizeof(CBShadow));
+        CBShadow *old = cb_find(*out, FALSE);
+        if ((d->BindFlags & D3D10_BIND_CONSTANT_BUFFER) && d->ByteWidth <= 512) {
+            CBShadow *e = old ? old : cb_find(*out, TRUE);
+            if (e) { e->size = d->ByteWidth; e->mapped = NULL; memset(e->data, 0, sizeof e->data);
+                     if (init && init->pSysMem) memcpy(e->data, init->pSysMem, d->ByteWidth); }
+            if (!o_BufMap) {           /* every buffer shares one vtable: hook Map/Unmap once */
+                void *p;
+                if ((p = patch_vtable(*out, VTIDX(ID3D10BufferVtbl, Map), (void *)h_BufMap))) o_BufMap = (PFN_BufMap)p;
+                if ((p = patch_vtable(*out, VTIDX(ID3D10BufferVtbl, Unmap), (void *)h_BufUnmap))) o_BufUnmap = (PFN_BufUnmap)p;
+            }
+        } else if (old) old->size = 0;  /* address reused by a non-constant buffer: never read it */
+    }
+    return hr;
+}
+static void STDMETHODCALLTYPE h_UpdateSub(ID3D10Device *dev, ID3D10Resource *r, UINT sub, const D3D10_BOX *box, const void *src, UINT rp, UINT dp)
+{
+    CBShadow *e = cb_find((ID3D10Buffer *)r, FALSE);
+    if (e && e->size && !box && sub == 0 && src) memcpy(e->data, src, e->size < 512 ? e->size : 512);
+    o_UpdateSub(dev, r, sub, box, src, rp, dp);
+}
+static void STDMETHODCALLTYPE h_VSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b)
+{
+    if (!g_inFx && b && start <= 1 && start + n > 1) g_vsCB1 = b[1 - start];
+    o_VSSetCB(dev, start, n, b);
+}
+static void STDMETHODCALLTYPE h_PSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b)
+{
+    if (!g_inFx && b && start == 0 && n > 0) g_psCB0 = b[0];
+    o_PSSetCB(dev, start, n, b);
+}
+
+/* camera state shared with the shaders */
+static struct {
+    BOOL valid, prevValid, sunValid; int tries;
+    float axis[3][3], campos[3], tanHalf, aspect, nearZ, vp[16], prevVP[16], sun[3], sunCol[3];
+    unsigned long long frame;
+} cam;
+
+static BOOL inv4(const float *m, float *o)
+{
+    float a[16]; memcpy(a, m, sizeof a);
+    float inv[16];
+    inv[0] = a[5]*a[10]*a[15]-a[5]*a[11]*a[14]-a[9]*a[6]*a[15]+a[9]*a[7]*a[14]+a[13]*a[6]*a[11]-a[13]*a[7]*a[10];
+    inv[4] = -a[4]*a[10]*a[15]+a[4]*a[11]*a[14]+a[8]*a[6]*a[15]-a[8]*a[7]*a[14]-a[12]*a[6]*a[11]+a[12]*a[7]*a[10];
+    inv[8] = a[4]*a[9]*a[15]-a[4]*a[11]*a[13]-a[8]*a[5]*a[15]+a[8]*a[7]*a[13]+a[12]*a[5]*a[11]-a[12]*a[7]*a[9];
+    inv[12] = -a[4]*a[9]*a[14]+a[4]*a[10]*a[13]+a[8]*a[5]*a[14]-a[8]*a[6]*a[13]-a[12]*a[5]*a[10]+a[12]*a[6]*a[9];
+    inv[1] = -a[1]*a[10]*a[15]+a[1]*a[11]*a[14]+a[9]*a[2]*a[15]-a[9]*a[3]*a[14]-a[13]*a[2]*a[11]+a[13]*a[3]*a[10];
+    inv[5] = a[0]*a[10]*a[15]-a[0]*a[11]*a[14]-a[8]*a[2]*a[15]+a[8]*a[3]*a[14]+a[12]*a[2]*a[11]-a[12]*a[3]*a[10];
+    inv[9] = -a[0]*a[9]*a[15]+a[0]*a[11]*a[13]+a[8]*a[1]*a[15]-a[8]*a[3]*a[13]-a[12]*a[1]*a[11]+a[12]*a[3]*a[9];
+    inv[13] = a[0]*a[9]*a[14]-a[0]*a[10]*a[13]-a[8]*a[1]*a[14]+a[8]*a[2]*a[13]+a[12]*a[1]*a[10]-a[12]*a[2]*a[9];
+    inv[2] = a[1]*a[6]*a[15]-a[1]*a[7]*a[14]-a[5]*a[2]*a[15]+a[5]*a[3]*a[14]+a[13]*a[2]*a[7]-a[13]*a[3]*a[6];
+    inv[6] = -a[0]*a[6]*a[15]+a[0]*a[7]*a[14]+a[4]*a[2]*a[15]-a[4]*a[3]*a[14]-a[12]*a[2]*a[7]+a[12]*a[3]*a[6];
+    inv[10] = a[0]*a[5]*a[15]-a[0]*a[7]*a[13]-a[4]*a[1]*a[15]+a[4]*a[3]*a[13]+a[12]*a[1]*a[7]-a[12]*a[3]*a[5];
+    inv[14] = -a[0]*a[5]*a[14]+a[0]*a[6]*a[13]+a[4]*a[1]*a[14]-a[4]*a[2]*a[13]-a[12]*a[1]*a[6]+a[12]*a[2]*a[5];
+    inv[3] = -a[1]*a[6]*a[11]+a[1]*a[7]*a[10]+a[5]*a[2]*a[11]-a[5]*a[3]*a[10]-a[9]*a[2]*a[7]+a[9]*a[3]*a[6];
+    inv[7] = a[0]*a[6]*a[11]-a[0]*a[7]*a[10]-a[4]*a[2]*a[11]+a[4]*a[3]*a[10]+a[8]*a[2]*a[7]-a[8]*a[3]*a[6];
+    inv[11] = -a[0]*a[5]*a[11]+a[0]*a[7]*a[9]+a[4]*a[1]*a[11]-a[4]*a[3]*a[9]-a[8]*a[1]*a[7]+a[8]*a[3]*a[5];
+    inv[15] = a[0]*a[5]*a[10]-a[0]*a[6]*a[9]-a[4]*a[1]*a[10]+a[4]*a[2]*a[9]+a[8]*a[1]*a[6]-a[8]*a[2]*a[5];
+    float det = a[0]*inv[0]+a[1]*inv[4]+a[2]*inv[8]+a[3]*inv[12];
+    if (fabsf(det) < 1e-12f) return FALSE;
+    for (int i = 0; i < 16; i++) o[i] = inv[i] / det;
+    return TRUE;
+}
+static void mul4(const float *a, const float *b, float *o)      /* row-major, row-vector convention: o = a * b */
+{
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++)
+        o[r*4+c] = a[r*4+0]*b[0*4+c] + a[r*4+1]*b[1*4+c] + a[r*4+2]*b[2*4+c] + a[r*4+3]*b[3*4+c];
+}
+static void try_capture(void)
+{
+    if (cam.frame == g_frameNo + 1 || cam.tries > 96) return;     /* one camera per frame, bounded effort */
+    cam.tries++;
+    CBShadow *e = cb_find(g_vsCB1, FALSE);
+    if (!e || e->size < 128) return;
+    const float *wvp = e->data, *w = e->data + 16;
+    if (fabsf(w[3]) > 1e-4f || fabsf(w[7]) > 1e-4f || fabsf(w[11]) > 1e-4f || fabsf(w[15] - 1.0f) > 1e-4f) return;  /* World must be affine */
+    float winv[16], vp[16];
+    if (!inv4(w, winv)) return;
+    mul4(winv, wvp, vp);
+    /* signature of JC2's reversed infinite projection: z column = (0, 0, 0, near) */
+    float zc = fabsf(vp[2]) + fabsf(vp[6]) + fabsf(vp[10]);
+    float c2 = sqrtf(vp[3]*vp[3] + vp[7]*vp[7] + vp[11]*vp[11]);
+    if (zc > 1e-3f || vp[14] < 0.01f || vp[14] > 5.0f || fabsf(c2 - 1.0f) > 0.02f) return;
+    float p00 = sqrtf(vp[0]*vp[0] + vp[4]*vp[4] + vp[8]*vp[8]), p11 = sqrtf(vp[1]*vp[1] + vp[5]*vp[5] + vp[9]*vp[9]);
+    if (p00 < 0.1f || p11 < 0.1f || p11 > 20.0f) return;
+    if (cam.valid) { memcpy(cam.prevVP, cam.vp, sizeof cam.vp); cam.prevValid = (cam.frame == g_frameNo); }
+    for (int i = 0; i < 3; i++) { cam.axis[0][i] = vp[i*4+0] / p00; cam.axis[1][i] = vp[i*4+1] / p11; cam.axis[2][i] = vp[i*4+3] / c2; }
+    for (int i = 0; i < 3; i++)
+        cam.campos[i] = -(vp[12] / p00 * cam.axis[0][i] + vp[13] / p11 * cam.axis[1][i] + vp[15] / c2 * cam.axis[2][i]);
+    cam.tanHalf = 1.0f / p11; cam.aspect = p11 / p00; cam.nearZ = vp[14];
+    memcpy(cam.vp, vp, sizeof vp);
+    cam.valid = TRUE; cam.frame = g_frameNo + 1;
+    CBShadow *g = cb_find(g_psCB0, FALSE);                         /* pixel-shader globals: cb0[3] sun colour, cb0[4] sun direction */
+    if (g && g->size >= 80) {
+        const float *sc = g->data + 12, *sd = g->data + 16;
+        float l = sqrtf(sd[0]*sd[0] + sd[1]*sd[1] + sd[2]*sd[2]);
+        if (fabsf(l - 1.0f) < 0.05f && sc[0] >= 0 && sc[1] >= 0 && sc[2] >= 0 && sc[0] + sc[1] + sc[2] < 1000.0f) {
+            for (int i = 0; i < 3; i++) { cam.sun[i] = -sd[i] / l; cam.sunCol[i] = sc[i]; }   /* direction toward the sun */
+            cam.sunValid = TRUE;
+        }
+    }
+}
+
+static void depth_snapshot(DepthTex *src);
+static void STDMETHODCALLTYPE h_ClearDSV(ID3D10Device *dev, ID3D10DepthStencilView *v, UINT flags, FLOAT depth, UINT8 stencil)
+{
+    if (!g_inFx && (flags & D3D10_CLEAR_DEPTH)) {
+        DepthTex *e = find_depth((ID3D10Resource *)dsv_texture(v));
+        if (e && e->w == g_bbW && e->h == g_bbH) {
+            /* keep the locked scene depth before the game clears it; the busiest pass of the frame wins */
+            if (e->tex == g_lockTex && e->draws > 32 && e->draws >= g_bestDraws) { g_bestDraws = e->draws; depth_snapshot(e); }
+            e->lastDraws = e->draws > e->lastDraws ? e->draws : e->lastDraws; e->draws = 0;
+        }
+    }
+    o_ClearDSV(dev, v, flags, depth, stencil);
+}
+
+static void hook_device(ID3D10Device *dev)
+{
+    static BOOL done; if (done) return; done = TRUE;
+    void *p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateTexture2D), (void *)h_CreateTex2D))) o_CreateTex2D = (PFN_CreateTex2D)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateDepthStencilView), (void *)h_CreateDSV))) o_CreateDSV = (PFN_CreateDSV)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, OMSetRenderTargets), (void *)h_OMSetRT))) o_OMSetRT = (PFN_OMSetRT)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, ClearDepthStencilView), (void *)h_ClearDSV))) o_ClearDSV = (PFN_ClearDSV)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, DrawIndexed), (void *)h_DrawIndexed))) o_DrawIndexed = (PFN_DrawIndexed)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, Draw), (void *)h_Draw))) o_Draw = (PFN_Draw)p;
+    if (cfg.camLink) {
+        if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateBuffer), (void *)h_CreateBuffer))) o_CreateBuffer = (PFN_CreateBuffer)p;
+        if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, UpdateSubresource), (void *)h_UpdateSub))) o_UpdateSub = (PFN_UpdateSub)p;
+        if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, VSSetConstantBuffers), (void *)h_VSSetCB))) o_VSSetCB = (PFN_SetCB)p;
+        if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, PSSetConstantBuffers), (void *)h_PSSetCB))) o_PSSetCB = (PFN_SetCB)p;
+    }
+    logf_("device hooked (depth capture %s)", cfg.depth ? "on" : "off");
+}
+
+/* ================================================================== GPU resources */
+typedef HRESULT (WINAPI *PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+typedef HRESULT (WINAPI *PFN_CreateStateBlock)(ID3D10Device *, D3D10_STATE_BLOCK_MASK *, ID3D10StateBlock **);
+typedef HRESULT (WINAPI *PFN_MaskEnableAll)(D3D10_STATE_BLOCK_MASK *);
+
+typedef struct { ID3D10Texture2D *tex; ID3D10RenderTargetView *rtv; ID3D10ShaderResourceView *srv; UINT w, h; } RT;
+enum { RT_DEPTH, RT_ND, RT_RAD, RT_GIRAW, RT_REFLRAW, RT_ACCGI, RT_ACCREFL, RT_META, RT_HISTGI, RT_HISTREFL, RT_PREVMETA, RT_DENA, RT_DENB,
+       RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_COUNT };
+#define RT_EFFECTS_END RT_HDR
+enum { PS_PREPARE, PS_TRACEGI, PS_TRACEREFL, PS_TEMPORAL, PS_STORE, PS_DEN1, PS_DEN2, PS_DEN3, PS_COMPOSITE, PS_TINT,
+       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_DEPTHCOPY, PS_COUNT };
+static const char *k_ps_names[PS_COUNT] = { "PS_Prepare", "PS_TraceGI", "PS_TraceRefl", "PS_Temporal", "PS_Store", "PS_Den1", "PS_Den2", "PS_Den3",
+                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", NULL };
+
+static const char k_depthcopy_src[] =
+    "Texture2D<float> d : register(t0);\n"
+    "float4 PS(float4 p : SV_Position) : SV_Target { return d.Load(int3(p.xy, 0)).xxxx; }\n";
+
+static struct {
+    BOOL ready, failed, effects;
+    ID3D10Device *dev;
+    ID3D10Texture2D *scene; ID3D10ShaderResourceView *sceneSRV;
+    ID3D10RenderTargetView *bbRTV;
+    RT rt[RT_COUNT];
+    ID3D10VertexShader *vs; ID3D10PixelShader *ps[PS_COUNT];
+    ID3D10SamplerState *sPoint, *sLinear; ID3D10Buffer *cb;
+    ID3D10StateBlock *sb;
+    ID3D10RasterizerState *rs; ID3D10DepthStencilState *ds; ID3D10BlendState *bs;
+    UINT w, h;
+    unsigned long long frames;
+    LARGE_INTEGER qpf, lastT;
+    ID3D10Texture2D *snapTex; ID3D10ShaderResourceView *snapSrcSRV;
+} fx;
+
+static void rt_release(RT *r)
+{
+    if (r->srv) ID3D10ShaderResourceView_Release(r->srv);
+    if (r->rtv) ID3D10RenderTargetView_Release(r->rtv);
+    if (r->tex) ID3D10Texture2D_Release(r->tex);
+    memset(r, 0, sizeof *r);
+}
+
+static BOOL rt_create(RT *r, UINT w, UINT h, DXGI_FORMAT f, UINT mips)
+{
+    D3D10_TEXTURE2D_DESC d; memset(&d, 0, sizeof d);
+    d.Width = w; d.Height = h; d.MipLevels = mips; d.ArraySize = 1; d.Format = f; d.SampleDesc.Count = 1;
+    d.Usage = D3D10_USAGE_DEFAULT; d.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+    d.MiscFlags = mips != 1 ? D3D10_RESOURCE_MISC_GENERATE_MIPS : 0;
+    r->w = w; r->h = h;
+    if (FAILED(ID3D10Device_CreateTexture2D(fx.dev, &d, NULL, &r->tex))) return FALSE;
+    D3D10_RENDER_TARGET_VIEW_DESC rv; memset(&rv, 0, sizeof rv); rv.Format = f; rv.ViewDimension = D3D10_RTV_DIMENSION_TEXTURE2D;
+    if (FAILED(ID3D10Device_CreateRenderTargetView(fx.dev, (ID3D10Resource *)r->tex, &rv, &r->rtv))) return FALSE;
+    if (FAILED(ID3D10Device_CreateShaderResourceView(fx.dev, (ID3D10Resource *)r->tex, NULL, &r->srv))) return FALSE;
+    return TRUE;
+}
+
+static void fx_release(void)
+{
+#define REL(x) if (fx.x) { IUnknown_Release((IUnknown *)fx.x); fx.x = NULL; }
+    for (int i = 0; i < RT_COUNT; i++) rt_release(&fx.rt[i]);
+    for (int i = 0; i < PS_COUNT; i++) REL(ps[i])
+    REL(sceneSRV) REL(scene) REL(bbRTV) REL(vs) REL(sPoint) REL(sLinear) REL(cb) REL(sb) REL(rs) REL(ds) REL(bs) REL(snapSrcSRV) REL(dev)
+    fx.snapTex = NULL; g_lockTex = g_candTex = NULL; g_candFrames = g_switchFrames = 0; fx.ready = FALSE; fx.effects = FALSE; g_snapValid = FALSE;
+}
+
+static ID3D10PixelShader *compile_ps(PFN_D3DCompile compile, const char *src, size_t len, const char *entry)
+{
+    ID3DBlob *b = NULL, *err = NULL; ID3D10PixelShader *ps = NULL;
+    if (FAILED(compile(src, len, "jc2fx", NULL, NULL, entry, "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &err))) {
+        logf_("compile %s failed: %s", entry, err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?");
+        if (err) ID3D10Blob_Release(err);
+        return NULL;
+    }
+    ID3D10Device_CreatePixelShader(fx.dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), &ps);
+    ID3D10Blob_Release(b);
+    return ps;
+}
+
+static BOOL fx_init(IDXGISwapChain *sc)
+{
+    HRESULT hr; ID3D10Texture2D *bb = NULL; ID3DBlob *vsb = NULL, *err = NULL;
+    if (FAILED(hr = IDXGISwapChain_GetDevice(sc, &IID_ID3D10Device, (void **)&fx.dev))) { logf_("GetDevice failed 0x%08lx", hr); return FALSE; }
+    if (FAILED(hr = IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) { logf_("GetBuffer failed 0x%08lx", hr); return FALSE; }
+    D3D10_TEXTURE2D_DESC td; ID3D10Texture2D_GetDesc(bb, &td);
+    fx.w = td.Width; fx.h = td.Height; g_bbW = td.Width; g_bbH = td.Height;
+    logf_("back buffer %ux%u format %d samples %u", td.Width, td.Height, td.Format, td.SampleDesc.Count);
+    if (td.SampleDesc.Count > 1) { logf_("MSAA back buffer: turn anti-aliasing off in game"); ID3D10Texture2D_Release(bb); return FALSE; }
+    hr = ID3D10Device_CreateRenderTargetView(fx.dev, (ID3D10Resource *)bb, NULL, &fx.bbRTV);
+    D3D10_TEXTURE2D_DESC cd = td; cd.BindFlags = D3D10_BIND_SHADER_RESOURCE; cd.Usage = D3D10_USAGE_DEFAULT; cd.CPUAccessFlags = 0; cd.MiscFlags = 0;
+    if (SUCCEEDED(hr)) hr = ID3D10Device_CreateTexture2D(fx.dev, &cd, NULL, &fx.scene);
+    if (SUCCEEDED(hr)) hr = ID3D10Device_CreateShaderResourceView(fx.dev, (ID3D10Resource *)fx.scene, NULL, &fx.sceneSRV);
+    ID3D10Texture2D_Release(bb);
+    if (FAILED(hr)) { logf_("scene copy creation failed 0x%08lx", hr); return FALSE; }
+
+    HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); if (!dc) dc = LoadLibraryA("d3dcompiler_43.dll");
+    PFN_D3DCompile compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : NULL;
+    if (!compile) { logf_("no D3DCompile available"); return FALSE; }
+    size_t len = strlen(k_fx_src);
+    if (FAILED(compile(k_fx_src, len, "jc2fx", NULL, NULL, "FullscreenVS", "vs_4_0", 0, 0, &vsb, &err))) {
+        logf_("vertex shader compile failed: %s", err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?"); return FALSE;
+    }
+    ID3D10Device_CreateVertexShader(fx.dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), &fx.vs);
+    ID3D10Blob_Release(vsb);
+    for (int i = 0; i < PS_COUNT; i++) if (k_ps_names[i]) fx.ps[i] = compile_ps(compile, k_fx_src, len, k_ps_names[i]);
+    fx.ps[PS_DEPTHCOPY] = compile_ps(compile, k_depthcopy_src, strlen(k_depthcopy_src), "PS");
+    if (!fx.vs || !fx.ps[PS_COMPOSITE] || !fx.ps[PS_TINT] || !fx.ps[PS_PREFILTER] || !fx.ps[PS_ADAPT] || !fx.ps[PS_FINAL] || !fx.ps[PS_SHAFTS] || !fx.ps[PS_AA]) { logf_("core shaders unavailable"); return FALSE; }
+
+    D3D10_SAMPLER_DESC sd; memset(&sd, 0, sizeof sd);
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D10_FLOAT32_MAX;
+    sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sPoint);
+    sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sLinear);
+    D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
+    bd.ByteWidth = 304; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+    D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
+    D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
+    D3D10_BLEND_DESC bld; memset(&bld, 0, sizeof bld); for (int i = 0; i < 8; i++) bld.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(ID3D10Device_CreateBuffer(fx.dev, &bd, NULL, &fx.cb)) || FAILED(ID3D10Device_CreateRasterizerState(fx.dev, &rd, &fx.rs)) ||
+        FAILED(ID3D10Device_CreateDepthStencilState(fx.dev, &dd, &fx.ds)) || FAILED(ID3D10Device_CreateBlendState(fx.dev, &bld, &fx.bs)) ||
+        !fx.sPoint || !fx.sLinear) { logf_("pipeline state creation failed"); return FALSE; }
+
+    HMODULE d3d10 = GetModuleHandleA("d3d10.dll"); if (!d3d10) d3d10 = LoadLibraryA("d3d10.dll");
+    PFN_CreateStateBlock csb = d3d10 ? (PFN_CreateStateBlock)GetProcAddress(d3d10, "D3D10CreateStateBlock") : NULL;
+    PFN_MaskEnableAll mea = d3d10 ? (PFN_MaskEnableAll)GetProcAddress(d3d10, "D3D10StateBlockMaskEnableAll") : NULL;
+    D3D10_STATE_BLOCK_MASK mask;
+    if (!csb || !mea || FAILED(mea(&mask)) || FAILED(csb(fx.dev, &mask, &fx.sb))) { logf_("state block unavailable"); return FALSE; }
+
+    if (!rt_create(&fx.rt[RT_HDR], fx.w, fx.h, DXGI_FORMAT_R16G16B16A16_FLOAT, 1) ||
+        !rt_create(&fx.rt[RT_GLARE], fx.w / 2, fx.h / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 0) ||
+        !rt_create(&fx.rt[RT_ADAPT0], 3, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1) ||
+        !rt_create(&fx.rt[RT_ADAPT1], 3, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1) ||
+        !rt_create(&fx.rt[RT_SHAFT], fx.w / 2, fx.h / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 1) ||
+        !rt_create(&fx.rt[RT_LDR], fx.w, fx.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1) ||
+        !rt_create(&fx.rt[RT_HIST0], fx.w, fx.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1) ||
+        !rt_create(&fx.rt[RT_HIST1], fx.w, fx.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1)) { logf_("camera/eye render targets failed"); return FALSE; }
+    { float z[4] = {0, 0, 0, 0}; ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[RT_ADAPT0].rtv, z); ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[RT_ADAPT1].rtv, z); }
+    QueryPerformanceFrequency(&fx.qpf); QueryPerformanceCounter(&fx.lastT);
+    fx.effects = (cfg.gi || cfg.refl) && fx.ps[PS_DEPTHCOPY] && fx.ps[PS_PREPARE] && fx.ps[PS_TRACEGI] && fx.ps[PS_TRACEREFL] &&
+                 fx.ps[PS_TEMPORAL] && fx.ps[PS_STORE] && fx.ps[PS_DEN1] && fx.ps[PS_DEN2] && fx.ps[PS_DEN3];
+    if (fx.effects) {
+        UINT hw = fx.w / 2, hh = fx.h / 2;
+        BOOL ok = rt_create(&fx.rt[RT_DEPTH], fx.w, fx.h, DXGI_FORMAT_R32_FLOAT, 1) && rt_create(&fx.rt[RT_RAD], hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
+        for (int i = RT_ND; ok && i < RT_EFFECTS_END; i++) if (i != RT_RAD) ok = rt_create(&fx.rt[i], hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
+        if (!ok) { logf_("effect render targets failed: GI/reflections off"); for (int i = 0; i < RT_EFFECTS_END; i++) rt_release(&fx.rt[i]); fx.effects = FALSE; }
+        else { float z[4] = {0, 0, 0, 0}; for (int i = RT_ND; i < RT_EFFECTS_END; i++) ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[i].rtv, z); }
+    } else if (cfg.gi || cfg.refl) logf_("effect shaders unavailable: GI/reflections off");
+    logf_("JC2FX ready: mode %d, effects %s, depth textures seen %d", cfg.mode, fx.effects ? "on" : "off", g_ndepth);
+    return TRUE;
+}
+
+/* ================================================================== passes */
+static void run_pass(int ps, int n_rt, ID3D10RenderTargetView **rtv, UINT w, UINT h, int n_srv, ID3D10ShaderResourceView **srv)
+{
+    ID3D10ShaderResourceView *nul[8] = {0};
+    ID3D10Device_PSSetShaderResources(fx.dev, 0, 8, nul);                 /* never read and write the same texture */
+    ID3D10Device_OMSetRenderTargets(fx.dev, n_rt, rtv, NULL);
+    D3D10_VIEWPORT vp = {0, 0, w, h, 0.0f, 1.0f}; ID3D10Device_RSSetViewports(fx.dev, 1, &vp);
+    ID3D10Device_PSSetShader(fx.dev, fx.ps[ps]);
+    ID3D10Device_PSSetShaderResources(fx.dev, 0, n_srv, srv);
+    ID3D10Device_Draw(fx.dev, 3, 0);
+}
+static void set_common_state(void)
+{
+    ID3D10Device_RSSetState(fx.dev, fx.rs);
+    ID3D10Device_OMSetDepthStencilState(fx.dev, fx.ds, 0);
+    float bf[4] = {0}; ID3D10Device_OMSetBlendState(fx.dev, fx.bs, bf, 0xffffffff);
+    ID3D10Device_IASetInputLayout(fx.dev, NULL);
+    ID3D10Device_IASetPrimitiveTopology(fx.dev, D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D10Device_VSSetShader(fx.dev, fx.vs);
+    ID3D10Device_GSSetShader(fx.dev, NULL);
+    ID3D10SamplerState *s[2] = { fx.sPoint, fx.sLinear }; ID3D10Device_PSSetSamplers(fx.dev, 0, 2, s);
+    ID3D10Device_PSSetConstantBuffers(fx.dev, 0, 1, &fx.cb);
+}
+
+static void depth_snapshot(DepthTex *m)
+{
+    if (!fx.ready || !fx.effects || cfg.mode != 2 || !m) return;
+    if (fx.snapTex != m->tex || !fx.snapSrcSRV) {
+        if (fx.snapSrcSRV) { ID3D10ShaderResourceView_Release(fx.snapSrcSRV); fx.snapSrcSRV = NULL; }
+        D3D10_SHADER_RESOURCE_VIEW_DESC v; memset(&v, 0, sizeof v);
+        v.Format = m->srv; v.ViewDimension = D3D10_SRV_DIMENSION_TEXTURE2D; v.Texture2D.MipLevels = 1;
+        if (FAILED(ID3D10Device_CreateShaderResourceView(fx.dev, (ID3D10Resource *)m->tex, &v, &fx.snapSrcSRV))) {
+            logf_("cannot read depth texture: GI/reflections off"); fx.effects = FALSE; return;
+        }
+        fx.snapTex = m->tex; logf_("capturing scene depth %ux%u format %d (%u draws)", m->w, m->h, m->srv, m->draws);
+    }
+    g_inFx = TRUE;
+    ID3D10StateBlock_Capture(fx.sb);
+    set_common_state();
+    run_pass(PS_DEPTHCOPY, 1, &fx.rt[RT_DEPTH].rtv, fx.w, fx.h, 1, &fx.snapSrcSRV);
+    ID3D10ShaderResourceView *nul = NULL; ID3D10Device_PSSetShaderResources(fx.dev, 0, 1, &nul);
+    ID3D10StateBlock_Apply(fx.sb);
+    g_inFx = FALSE;
+    g_snapValid = TRUE;
+}
+
+static void fx_render(IDXGISwapChain *sc)
+{
+    if (cfg.mode == 0 || fx.failed) return;
+    if (!fx.ready) {
+        if (!fx_init(sc)) { fx.failed = TRUE; fx_release(); logf_("falling back to pass-through"); return; }
+        fx.ready = TRUE;
+    }
+    {   /* buffers not cleared before Present: take the busiest screen-sized one if it beats this frame's best */
+        DepthTex *busiest = NULL; unsigned bd = 0;
+        for (int i = 0; i < g_ndepth; i++) {
+            DepthTex *e = &g_depths[i]; unsigned d = e->draws > e->lastDraws ? e->draws : e->lastDraws;
+            if (e->w == g_bbW && e->h == g_bbH && d > 32 && d > bd) { busiest = e; bd = d; }
+        }
+        ID3D10Texture2D *bt = busiest ? busiest->tex : NULL;
+        if (!g_lockTex) {                                   /* lock after 20 consecutive frames as the busiest */
+            if (bt && bt == g_candTex) { if (++g_candFrames >= 20) { g_lockTex = bt; logf_("scene depth buffer locked (%ux%u, %u draws)", busiest->w, busiest->h, bd); } }
+            else { g_candTex = bt; g_candFrames = 1; }
+        } else if (bt && bt != g_lockTex) {                 /* re-lock only if another one is busier for 4 s */
+            if (++g_switchFrames >= 240) { g_lockTex = bt; g_switchFrames = 0; logf_("scene depth buffer re-locked (%u draws)", bd); }
+        } else g_switchFrames = 0;
+        DepthTex *lk = g_lockTex ? find_depth((ID3D10Resource *)g_lockTex) : NULL;
+        if (!lk) g_lockTex = NULL;
+        else if (lk->draws > 32 && lk->draws >= g_bestDraws && fx.effects && cfg.mode == 2) depth_snapshot(lk);
+        if (fx.frames == 120 || fx.frames == 1200)
+            for (int i = 0; i < g_ndepth; i++)
+                logf_("  depth #%d %ux%u format %d: %u draws this frame (most before a clear: %u)", i + 1, g_depths[i].w, g_depths[i].h,
+                      g_depths[i].srv, g_depths[i].draws, g_depths[i].lastDraws);
+        for (int i = 0; i < g_ndepth; i++) { g_depths[i].draws = 0; g_depths[i].lastDraws = 0; }
+        g_bestDraws = 0;
+    }
+
+    ID3D10Texture2D *bb = NULL;
+    if (FAILED(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) return;
+    g_inFx = TRUE;
+    ID3D10StateBlock_Capture(fx.sb);
+    ID3D10Device_CopyResource(fx.dev, (ID3D10Resource *)fx.scene, (ID3D10Resource *)bb);
+    ID3D10Texture2D_Release(bb);
+
+    BOOL live = fx.effects && g_snapValid;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    float dt = fx.qpf.QuadPart ? (float)((double)(now.QuadPart - fx.lastT.QuadPart) / (double)fx.qpf.QuadPart) : 0.016f;
+    fx.lastT = now;
+    float *p;
+    if (SUCCEEDED(ID3D10Buffer_Map(fx.cb, D3D10_MAP_WRITE_DISCARD, 0, (void **)&p))) {
+        float hw = (float)(fx.w / 2), hh = (float)(fx.h / 2);
+        BOOL cl = cam.valid && cam.frame == g_frameNo + 1;           /* camera captured this frame */
+        float sv[3] = {0, 0, 0};
+        for (int i = 0; i < 3; i++) sv[i] = cam.sun[0] * cam.axis[i][0] + cam.sun[1] * cam.axis[i][1] + cam.sun[2] * cam.axis[i][2];
+        float v[76] = { (float)fx.w, (float)fx.h, 1.0f / fx.w, 1.0f / fx.h,
+                        hw, hh, 1.0f / hw, 1.0f / hh,
+                        cl ? cam.tanHalf : tanf(cfg.fov * 0.5f * 3.14159265f / 180.0f), cl ? cam.aspect : (float)fx.w / (float)fx.h,
+                        cl ? cam.nearZ : cfg.nearPlane, 2000.0f,
+                        cfg.giStrength, cfg.aoStrength, cfg.rayLength, cfg.thickness,
+                        (float)(fx.frames % 100000), cfg.reflStrength, cfg.sharpen, cfg.vignette,
+                        (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)cfg.debug,
+                        cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt,
+                        dt, cfg.night, cfg.chroma, (float)(fx.effects && g_snapValid),
+                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, 0.0f,
+                        cam.axis[0][0], cam.axis[0][1], cam.axis[0][2], cam.campos[0],
+                        cam.axis[1][0], cam.axis[1][1], cam.axis[1][2], cam.campos[1],
+                        cam.axis[2][0], cam.axis[2][1], cam.axis[2][2], cam.campos[2],
+                        sv[0], sv[1], sv[2], (float)(cl && cam.sunValid) * (cam.sun[1] > -0.05f ? 1.0f : 0.0f),
+                        cam.sunCol[0], cam.sunCol[1], cam.sunCol[2], (float)cl,
+                        cam.prevVP[0], cam.prevVP[1], cam.prevVP[2], cam.prevVP[3],
+                        cam.prevVP[4], cam.prevVP[5], cam.prevVP[6], cam.prevVP[7],
+                        cam.prevVP[8], cam.prevVP[9], cam.prevVP[10], cam.prevVP[11],
+                        cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
+                        (float)(cl && cam.prevValid && cfg.taa), cfg.contact, (float)cfg.taa, 0.0f };
+        memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb);
+    }
+    set_common_state();
+    if (cfg.mode == 1) {
+        run_pass(PS_TINT, 1, &fx.bbRTV, fx.w, fx.h, 1, &fx.sceneSRV);
+    } else if (live) {
+        UINT hw = fx.w / 2, hh = fx.h / 2; RT *r = fx.rt;
+        ID3D10RenderTargetView *o2[2] = { r[RT_ND].rtv, r[RT_RAD].rtv };
+        ID3D10ShaderResourceView *s3[3] = { r[RT_DEPTH].srv, fx.sceneSRV, r[RT_HISTGI].srv };
+        run_pass(PS_PREPARE, 2, o2, hw, hh, 3, s3);
+        ID3D10Device_OMSetRenderTargets(fx.dev, 0, NULL, NULL);
+        ID3D10Device_GenerateMips(fx.dev, r[RT_RAD].srv);
+        ID3D10ShaderResourceView *s2[2] = { r[RT_ND].srv, r[RT_RAD].srv };
+        if (cfg.gi) run_pass(PS_TRACEGI, 1, &r[RT_GIRAW].rtv, hw, hh, 2, s2);
+        if (cfg.refl) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, hw, hh, 2, s2);
+        ID3D10RenderTargetView *o3[3] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv };
+        ID3D10ShaderResourceView *s7[7] = { r[RT_GIRAW].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv };
+        run_pass(PS_TEMPORAL, 3, o3, hw, hh, 7, s7);
+        ID3D10RenderTargetView *h3[3] = { r[RT_HISTGI].rtv, r[RT_HISTREFL].rtv, r[RT_PREVMETA].rtv };
+        ID3D10ShaderResourceView *a3[3] = { r[RT_ACCGI].srv, r[RT_ACCREFL].srv, r[RT_META].srv };
+        run_pass(PS_STORE, 3, h3, hw, hh, 3, a3);
+        ID3D10ShaderResourceView *d1[3] = { r[RT_ACCGI].srv, r[RT_ND].srv, r[RT_META].srv };
+        run_pass(PS_DEN1, 1, &r[RT_DENA].rtv, hw, hh, 3, d1);
+        ID3D10ShaderResourceView *d2[3] = { r[RT_DENA].srv, r[RT_ND].srv, r[RT_META].srv };
+        run_pass(PS_DEN2, 1, &r[RT_DENB].rtv, hw, hh, 3, d2);
+        ID3D10ShaderResourceView *d3[3] = { r[RT_DENB].srv, r[RT_ND].srv, r[RT_META].srv };
+        run_pass(PS_DEN3, 1, &r[RT_DENA].rtv, hw, hh, 3, d3);
+        ID3D10ShaderResourceView *c5[5] = { fx.sceneSRV, r[RT_DENA].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv };
+        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 5, c5);
+    } else {
+        ID3D10ShaderResourceView *c1[1] = { fx.sceneSRV };          /* sharpening only before the camera/eye chain (no depth yet) */
+        run_pass(PS_COMPOSITE, 1, &fx.rt[RT_HDR].rtv, fx.w, fx.h, 1, c1);
+    }
+    if (cfg.mode == 2) {                                             /* physically based camera / eye */
+        RT *r = fx.rt; int cur = (int)(fx.frames & 1), prev = cur ^ 1;
+        ID3D10ShaderResourceView *depth = (fx.effects && g_snapValid) ? r[RT_DEPTH].srv : NULL;
+        run_pass(PS_PREFILTER, 1, &r[RT_GLARE].rtv, fx.w / 2, fx.h / 2, 1, &r[RT_HDR].srv);
+        ID3D10Device_OMSetRenderTargets(fx.dev, 0, NULL, NULL);
+        ID3D10Device_GenerateMips(fx.dev, r[RT_GLARE].srv);
+        ID3D10ShaderResourceView *a4[4] = { r[RT_GLARE].srv, r[RT_ADAPT0 + prev].srv, r[RT_HDR].srv, depth };
+        run_pass(PS_ADAPT, 1, &r[RT_ADAPT0 + cur].rtv, 3, 1, 4, a4);
+        ID3D10ShaderResourceView *s3[3] = { r[RT_GLARE].srv, r[RT_ADAPT0 + cur].srv, depth };
+        if (cfg.shafts > 0.0f) run_pass(PS_SHAFTS, 1, &r[RT_SHAFT].rtv, fx.w / 2, fx.h / 2, 3, s3);
+        ID3D10ShaderResourceView *f5[5] = { r[RT_HDR].srv, r[RT_GLARE].srv, r[RT_ADAPT0 + cur].srv, depth, r[RT_SHAFT].srv };
+        if (cfg.aa) {
+            run_pass(PS_FINAL, 1, &r[RT_LDR].rtv, fx.w, fx.h, 5, f5);
+            ID3D10ShaderResourceView *q3[3] = { r[RT_LDR].srv, depth, r[RT_HIST0 + prev].srv };
+            ID3D10RenderTargetView *o2[2] = { fx.bbRTV, r[RT_HIST0 + cur].rtv };
+            run_pass(PS_AA, 2, o2, fx.w, fx.h, 3, q3);
+        } else run_pass(PS_FINAL, 1, &fx.bbRTV, fx.w, fx.h, 5, f5);
+    }
+    ID3D10ShaderResourceView *nul[8] = {0}; ID3D10Device_PSSetShaderResources(fx.dev, 0, 8, nul);
+    ID3D10StateBlock_Apply(fx.sb);
+    g_inFx = FALSE;
+    if (fx.frames == 120 || fx.frames == 1200) {
+        if (cam.valid)
+            logf_("engine link: camera captured (vertical FOV %.1f deg, aspect %.3f, near %.3f m, camera at %.1f %.1f %.1f), sun %s (%.2f %.2f %.2f, colour %.2f %.2f %.2f)",
+                  2.0f * atanf(cam.tanHalf) * 57.2958f, cam.aspect, cam.nearZ, cam.campos[0], cam.campos[1], cam.campos[2],
+                  cam.sunValid ? "captured" : "not found", cam.sun[0], cam.sun[1], cam.sun[2], cam.sunCol[0], cam.sunCol[1], cam.sunCol[2]);
+        else logf_("engine link: camera NOT captured (%s) - using FOV/DepthNear from the ini", cfg.camLink ? "no matching buffer seen" : "CameraLink=0");
+    }
+    if (fx.frames == 120 || fx.frames == 1200)
+        logf_("frame %llu: depth textures %d, screen-sized depth %s, scene depth %s, effects %s", fx.frames, g_ndepth, main_depth() ? "found" : "NOT found",
+              g_snapValid ? "captured" : "not captured", live ? "RUNNING (GI/AO/reflections)" : "sharpen+vignette only");
+}
+
+/* ================================================================== swap chain + factory hooks */
+typedef HRESULT (STDMETHODCALLTYPE *PFN_Present)(IDXGISwapChain *, UINT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_Resize)(IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSC)(IDXGIFactory *, IUnknown *, DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
+static PFN_Present o_Present; static PFN_Resize o_Resize; static PFN_CreateSC o_CreateSC;
+
+static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT flags)
+{
+    if (fx.frames < 3 || fx.frames % 3600 == 0) logf_("Present #%llu", fx.frames);
+    fx_render(sc);
+    fx.frames++; g_frameNo++; cam.tries = 0;
+    return o_Present(sc, sync, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE h_Resize(IDXGISwapChain *sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl)
+{
+    logf_("ResizeBuffers %ux%u: releasing effect resources", w, h);
+    fx_release(); fx.failed = FALSE;
+    if (w && h) { g_bbW = w; g_bbH = h; }
+    return o_Resize(sc, n, w, h, f, fl);
+}
+
+static HRESULT STDMETHODCALLTYPE h_CreateSC(IDXGIFactory *f, IUnknown *dev, DXGI_SWAP_CHAIN_DESC *d, IDXGISwapChain **sc)
+{
+    if (dev) {
+        ID3D10Device *d10 = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface(dev, &IID_ID3D10Device, (void **)&d10)) && d10) { hook_device(d10); ID3D10Device_Release(d10); }
+    }
+    if (d) { g_bbW = d->BufferDesc.Width; g_bbH = d->BufferDesc.Height; }
+    HRESULT hr = o_CreateSC(f, dev, d, sc);
+    if (d) logf_("CreateSwapChain %ux%u fmt %d windowed %d samples %u -> 0x%08lx",
+                 d->BufferDesc.Width, d->BufferDesc.Height, d->BufferDesc.Format, d->Windowed, d->SampleDesc.Count, hr);
+    if (SUCCEEDED(hr) && sc && *sc) {
+        void *p = patch_vtable(*sc, 8, (void *)h_Present); if (p) o_Present = (PFN_Present)p;
+        void *r = patch_vtable(*sc, 13, (void *)h_Resize); if (r) o_Resize = (PFN_Resize)r;
+        logf_("swap chain hooked");
+    }
+    return hr;
+}
+
+static void hook_factory(void *factory)
+{
+    void *p = patch_vtable(factory, 10, (void *)h_CreateSC);
+    if (p) { o_CreateSC = (PFN_CreateSC)p; logf_("factory hooked"); }
+}
+
+HRESULT WINAPI CreateDXGIFactory(REFIID riid, void **pp)
+{
+    if (!load_real() || !r_CreateDXGIFactory) return E_FAIL;
+    HRESULT hr = r_CreateDXGIFactory(riid, pp);
+    logf_("CreateDXGIFactory -> 0x%08lx", hr);
+    if (SUCCEEDED(hr) && pp && *pp) hook_factory(*pp);
+    return hr;
+}
+HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **pp)
+{
+    if (!load_real() || !r_CreateDXGIFactory1) return E_FAIL;
+    HRESULT hr = r_CreateDXGIFactory1(riid, pp);
+    logf_("CreateDXGIFactory1 -> 0x%08lx", hr);
+    if (SUCCEEDED(hr) && pp && *pp) hook_factory(*pp);
+    return hr;
+}
+HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **pp)
+{
+    if (!load_real() || !r_CreateDXGIFactory2) return E_FAIL;
+    HRESULT hr = r_CreateDXGIFactory2(flags, riid, pp);
+    logf_("CreateDXGIFactory2 -> 0x%08lx", hr);
+    if (SUCCEEDED(hr) && pp && *pp) hook_factory(*pp);
+    return hr;
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
+{
+    (void)res;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(inst);
+        GetModuleFileNameA(inst, g_dir, MAX_PATH);
+        char *slash = strrchr(g_dir, '\\'); if (slash) *slash = 0;
+        char logp[MAX_PATH]; snprintf(logp, sizeof logp, "%s\\JC2FX.log", g_dir);
+        g_log = fopen(logp, "w");
+        if (!g_log) {
+            char prof[MAX_PATH] = ""; GetEnvironmentVariableA("USERPROFILE", prof, MAX_PATH);
+            snprintf(logp, sizeof logp, "%s\\Documents\\JC2FX.log", prof);
+            g_log = fopen(logp, "w");
+        }
+        char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
+        logf_("JC2FX v4.1 loaded into process %lu", GetCurrentProcessId());
+        logf_("game: %s", exe);
+        logf_("JC2FX folder: %s | log: %s", g_dir, logp);
+        load_config();
+        load_real();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        logf_("unloading after %llu frames", fx.frames);
+        if (g_log) fclose(g_log);
+    }
+    return TRUE;
+}
