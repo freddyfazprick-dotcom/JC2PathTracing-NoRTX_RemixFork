@@ -32,6 +32,7 @@
 /* ================================================================== logging & config */
 static FILE *g_log;
 static char g_dir[MAX_PATH];
+static LARGE_INTEGER g_t0;           /* v4.26: process start-up time (JC2FX load) */
 static struct {
     int mode, gi, refl, depth, debug;
     float sharpen, vignette, giStrength, aoStrength, rayLength, thickness, reflStrength, nearPlane, fov, temporalMax;
@@ -448,9 +449,12 @@ static int psk_find(void *ps)
     }
     return 0;
 }
+static volatile LONG64 g_psTicks;     /* v4.26: time the game spends creating pixel shaders (driver compile) */
 static HRESULT STDMETHODCALLTYPE h_CreatePS(ID3D10Device *dev, const void *code, SIZE_T len, ID3D10PixelShader **out)
 {
+    LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
     HRESULT hr = o_CreatePS(dev, code, len, out);
+    QueryPerformanceCounter(&b); InterlockedExchangeAdd64(&g_psTicks, b.QuadPart - a.QuadPart);
     if (SUCCEEDED(hr) && out && *out && code && !g_inFx) {
         InterlockedIncrement(&g_psCreated);
         int k = ps_kind_of(code, len);
@@ -1579,6 +1583,11 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT f
 {
     if (fx.frames < 3 || fx.frames % 3600 == 0) {
         logf_("Present #%llu", fx.frames);
+        {   /* v4.26 boot timing: how long since JC2FX loaded, and how much of it was the driver compiling game shaders */
+            LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+            logf_("  timing: %.1f s since start-up; the game created %ld pixel shaders, %.1f s of that in the driver",
+                  (double)(now.QuadPart - g_t0.QuadPart) / (double)f.QuadPart, g_psCreated, (double)g_psTicks / (double)f.QuadPart);
+        }
         /* v4.25: the Steam overlay's renderer has been loaded in every nvwgf2um.dll+0xb1c51b crash dump */
         static BOOL warned;
         if (!warned && GetModuleHandleA("gameoverlayrenderer.dll")) {
@@ -1654,7 +1663,12 @@ static void load_jc2mod(void)
     char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\JC2Mod.dll", g_dir);
     if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return;
     HMODULE m = LoadLibraryA(p);
-    if (m) logf_("JC2Mod.dll loaded (see JC2Mod.log)"); else logf_("JC2Mod.dll found but failed to load (error %lu)", GetLastError());
+    if (!m) { logf_("JC2Mod.dll found but failed to load (error %lu)", GetLastError()); return; }
+    /* v4.27: start it right here on the game's thread, before the game creates its device (JC2Mod's CUDA fix must be in
+       place before the game checks for CUDA); older JC2Mod builds start themselves on a thread */
+    void (*start)(void) = (void (*)(void))(void *)GetProcAddress(m, "jc2mod_start");
+    if (start) start();
+    logf_("JC2Mod.dll loaded%s (see JC2Mod.log)", start ? " and started" : "");
 }
 
 HRESULT WINAPI CreateDXGIFactory(REFIID riid, void **pp)
@@ -1716,7 +1730,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
 {
     (void)res;
     if (reason == DLL_PROCESS_ATTACH) {
-        InitializeCriticalSection(&g_cs);
+        InitializeCriticalSection(&g_cs); QueryPerformanceCounter(&g_t0);
         AddVectoredExceptionHandler(1, crash_logger);
         DisableThreadLibraryCalls(inst);
         GetModuleFileNameA(inst, g_dir, MAX_PATH);
@@ -1729,7 +1743,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.25 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.27 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
