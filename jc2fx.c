@@ -37,6 +37,7 @@ static struct {
     float visibility, aerial, glare, adapt, night, chroma, shafts, contact;
     int aa, deband, camLink, taa;
     int depthFallback;
+    float lutStrength, grain, lensCA;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -80,6 +81,9 @@ static void load_config(void)
     cfg.aa = GetPrivateProfileIntA("JC2FX", "AntiAliasing", 1, ini);
     cfg.shafts = ini_float(ini, "SunShafts", "0.5");
     cfg.depthFallback = GetPrivateProfileIntA("JC2FX", "DepthAtPresent", 1, ini);
+    cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
+    cfg.grain = ini_float(ini, "SensorNoise", "0.25");
+    cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
     cfg.deband = GetPrivateProfileIntA("JC2FX", "Deband", 1, ini);
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
@@ -791,7 +795,7 @@ static struct {
     ID3D10RenderTargetView *bbRTV;
     RT rt[RT_COUNT];
     ID3D10VertexShader *vs; ID3D10PixelShader *ps[PS_COUNT];
-    ID3D10SamplerState *sPoint, *sLinear; ID3D10Buffer *cb;
+    ID3D10SamplerState *sPoint, *sLinear; ID3D10Buffer *cb; ID3D10ShaderResourceView *lutSRV; int lutN;
     ID3D10StateBlock *sb;
     ID3D10RasterizerState *rs; ID3D10DepthStencilState *ds; ID3D10BlendState *bs;
     UINT w, h;
@@ -827,6 +831,7 @@ static void fx_release(void)
     for (int i = 0; i < 2; i++) if (g_fbStage[i]) { ID3D10Texture2D_Release(g_fbStage[i]); g_fbStage[i] = NULL; }
     g_fbPending = -1; g_fbValid = FALSE;
 #define REL(x) if (fx.x) { IUnknown_Release((IUnknown *)fx.x); fx.x = NULL; }
+    REL(lutSRV); fx.lutN = 0;
     for (int i = 0; i < RT_COUNT; i++) rt_release(&fx.rt[i]);
     for (int i = 0; i < PS_COUNT; i++) REL(ps[i])
     REL(sceneSRV) REL(scene) REL(bbRTV) REL(vs) REL(sPoint) REL(sLinear) REL(cb) REL(sb) REL(rs) REL(ds) REL(bs) REL(snapSrcSRV) REL(dev)
@@ -844,6 +849,31 @@ static ID3D10PixelShader *compile_ps(PFN_D3DCompile compile, const char *src, si
     ID3D10Device_CreatePixelShader(fx.dev, ID3D10Blob_GetBufferPointer(b), ID3D10Blob_GetBufferSize(b), &ps);
     ID3D10Blob_Release(b);
     return ps;
+}
+
+/* v4.9 colour grading: an Adobe/Resolve .cube 3D LUT (JC2FX_LUT.cube next to the game), applied to the final display
+   image like a film/camera look table. Any size up to 64^3; LUT_1D files are ignored. */
+static void load_lut(void)
+{
+    char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\JC2FX_LUT.cube", g_dir);
+    FILE *f = fopen(path, "r"); if (!f) return;
+    int n = 0, k = 0; char line[256]; float *data = NULL;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "LUT_3D_SIZE", 11)) { n = atoi(line + 11); if (n < 2 || n > 64) break; data = (float *)calloc((size_t)n * n * n * 4, sizeof(float)); continue; }
+        float r, g, b;
+        if (data && k < n * n * n && sscanf(line, "%f %f %f", &r, &g, &b) == 3) { data[k * 4] = r; data[k * 4 + 1] = g; data[k * 4 + 2] = b; data[k * 4 + 3] = 1; k++; }
+    }
+    fclose(f);
+    if (!data || k != n * n * n) { logf_("colour grading: %s is not a complete 3D .cube LUT (size %d, %d entries) - ignored", path, n, k); free(data); return; }
+    D3D10_TEXTURE3D_DESC d; memset(&d, 0, sizeof d);
+    d.Width = d.Height = d.Depth = n; d.MipLevels = 1; d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; d.Usage = D3D10_USAGE_IMMUTABLE; d.BindFlags = D3D10_BIND_SHADER_RESOURCE;
+    D3D10_SUBRESOURCE_DATA s = { data, (UINT)n * 16, (UINT)(n * n * 16) };
+    ID3D10Texture3D *t = NULL;
+    if (SUCCEEDED(ID3D10Device_CreateTexture3D(fx.dev, &d, &s, &t)) && SUCCEEDED(ID3D10Device_CreateShaderResourceView(fx.dev, (ID3D10Resource *)t, NULL, &fx.lutSRV))) {
+        fx.lutN = n; logf_("colour grading: %dx%dx%d LUT loaded from JC2FX_LUT.cube (strength %.2f)", n, n, n, cfg.lutStrength);
+    } else logf_("colour grading: could not create the LUT texture");
+    if (t) ID3D10Texture3D_Release(t);
+    free(data);
 }
 
 static BOOL fx_init(IDXGISwapChain *sc)
@@ -880,7 +910,7 @@ static BOOL fx_init(IDXGISwapChain *sc)
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sPoint);
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sLinear);
     D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = 304; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+    bd.ByteWidth = 320; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
     D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
     D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
     D3D10_BLEND_DESC bld; memset(&bld, 0, sizeof bld); for (int i = 0; i < 8; i++) bld.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
@@ -926,6 +956,7 @@ static void run_pass(int ps, int n_rt, ID3D10RenderTargetView **rtv, UINT w, UIN
     D3D10_VIEWPORT vp = {0, 0, w, h, 0.0f, 1.0f}; ID3D10Device_RSSetViewports(fx.dev, 1, &vp);
     ID3D10Device_PSSetShader(fx.dev, fx.ps[ps]);
     ID3D10Device_PSSetShaderResources(fx.dev, 0, n_srv, srv);
+    if (ps == PS_FINAL && fx.lutSRV) ID3D10Device_PSSetShaderResources(fx.dev, 7, 1, &fx.lutSRV);   /* colour grading LUT */
     ID3D10Device_Draw(fx.dev, 3, 0);
 }
 static void set_common_state(void)
@@ -1032,6 +1063,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     if (cfg.mode == 0 || fx.failed) return;
     if (!fx.ready) {
         if (!fx_init(sc)) { fx.failed = TRUE; fx_release(); logf_("falling back to pass-through"); return; }
+        load_lut();
         fx.ready = TRUE;
     }
     {   /* buffers not cleared before Present: take the busiest screen-sized one if it beats this frame's best */
@@ -1085,7 +1117,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
         BOOL cl = cam.valid && cam.frame == g_frameNo + 1;           /* camera captured this frame */
         float sv[3] = {0, 0, 0};
         for (int i = 0; i < 3; i++) sv[i] = cam.sun[0] * cam.axis[i][0] + cam.sun[1] * cam.axis[i][1] + cam.sun[2] * cam.axis[i][2];
-        float v[76] = { (float)fx.w, (float)fx.h, 1.0f / fx.w, 1.0f / fx.h,
+        float v[80] = { (float)fx.w, (float)fx.h, 1.0f / fx.w, 1.0f / fx.h,
                         hw, hh, 1.0f / hw, 1.0f / hh,
                         cl ? cam.tanHalf : tanf(cfg.fov * 0.5f * 3.14159265f / 180.0f), cl ? cam.aspect : (float)fx.w / (float)fx.h,
                         cl ? cam.nearZ : cfg.nearPlane, 2000.0f,
@@ -1104,7 +1136,8 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cam.prevVP[4], cam.prevVP[5], cam.prevVP[6], cam.prevVP[7],
                         cam.prevVP[8], cam.prevVP[9], cam.prevVP[10], cam.prevVP[11],
                         cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
-                        (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, 0.0f };
+                        (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, 0.0f,
+                        fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN };
         memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb);
     }
     set_common_state();
@@ -1324,7 +1357,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.8 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.9 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

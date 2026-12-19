@@ -18,10 +18,12 @@ cbuffer P : register(b0)
     float4 g_sunCol;              // JC2's sun colour, w = camera captured this frame
     float4 g_pvp0, g_pvp1, g_pvp2, g_pvp3;   // previous frame's view-projection (rows)
     float4 g_link;                // x = temporal reprojection valid, y = contact shadow strength, z = temporal AA on
+    float4 g_fox;                 // camera stage: x = LUT strength, y = sensor noise, z = lateral chromatic aberration, w = LUT size
 };
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
 Texture2D t4 : register(t4); Texture2D t5 : register(t5); Texture2D t6 : register(t6);
+Texture3D tLut : register(t7);
 SamplerState sPoint : register(s0);
 SamplerState sLinear : register(s1);
 
@@ -509,6 +511,14 @@ bool RawSky(float d) { return d <= g_cam.z / 25000.0; }
 float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float3 hdr = t0.SampleLevel(sPoint, uv, 0).rgb;
+    // 0. lateral chromatic aberration of a real lens: magnification differs slightly per wavelength, so red and blue
+    //    images are scaled about the optical centre (grows linearly with field radius; ~1 px at the corners at 0.5)
+    if (g_fox.z > 0.0)
+    {
+        float k = 0.0006 * g_fox.z; float2 d = uv - 0.5;
+        hdr.r = t0.SampleLevel(sLinear, 0.5 + d * (1.0 + k), 0).r;
+        hdr.b = t0.SampleLevel(sLinear, 0.5 + d * (1.0 - k), 0).b;
+    }
     int dbg = int(g_fx2.w + 0.5);
     if (dbg >= 1 && dbg <= 5) return float4(ToGamma(TM(hdr)), 1);
     float4 adapt = t2.SampleLevel(sPoint, float2(1.0 / 6.0, 0.5), 0);
@@ -565,6 +575,16 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float expo = clamp(0.2 / max(Lavg, 1e-3), 0.35, 3.0);
     hdr *= pow(expo, g_phys.w * 0.5);
 
+    // 3b. sensor noise: photon shot noise is Poisson, so its standard deviation grows with the square root of the signal;
+    //     in dim scenes the camera/eye raises gain and the noise becomes visible (it disappears in daylight)
+    if (g_fox.y > 0.0)
+    {
+        float2 rn = Rand3(vpos.xy, 17u).xy;
+        float gn = sqrt(-2.0 * log(max(rn.x, 1e-6))) * cos(6.2831853 * rn.y);      // Box-Muller: unit Gaussian
+        float gain = clamp(sqrt(0.2 / max(Lavg, 1e-3)), 1.0, 4.0);
+        hdr = max(hdr + gn * sqrt(max(hdr, 0.0) * 0.01) * g_fox.y * gain, 0.0);
+    }
+
     // 4. mesopic / scotopic vision at night: colour fades toward the rods' blue-shifted response, fine detail
     //    softens (rods pool over larger receptive fields)
     if (g_phys2.y > 0.0)
@@ -600,6 +620,13 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     hdr *= lerp(1.0, cosT * cosT * cosT * cosT, g_fx.w);
 
     float3 outc = ToGamma(TM(hdr));
+    // 6. colour grading: a film/camera look table (3D LUT from JC2FX_LUT.cube) on the display image
+    if (g_fox.x > 0.0 && g_fox.w >= 2.0)
+    {
+        float n = g_fox.w;
+        float3 graded = tLut.SampleLevel(sLinear, saturate(outc) * ((n - 1.0) / n) + 0.5 / n, 0).rgb;
+        outc = lerp(outc, graded, saturate(g_fox.x));
+    }
     // debanding: triangular-PDF dither of +-1 LSB before the 8-bit back buffer, so smooth skies show no steps
     if (g_fx3.z > 0.0)
     {
