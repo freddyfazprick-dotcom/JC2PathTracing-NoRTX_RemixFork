@@ -1637,12 +1637,24 @@ static void hook_factory(void *factory)
     if (p) { o_CreateSC = (PFN_CreateSC)p; logf_("factory hooked"); }
 }
 
+/* v4.24: load the JC2Mod framework (JC2Mod.dll, Rust) from the JC2FX folder if it is there. This runs on the game's
+   first DXGI call, early in start-up and outside the loader lock; JC2Mod logs to JC2Mod.log. */
+static void load_jc2mod(void)
+{
+    static LONG once; if (InterlockedExchange(&once, 1)) return;
+    char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\JC2Mod.dll", g_dir);
+    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return;
+    HMODULE m = LoadLibraryA(p);
+    if (m) logf_("JC2Mod.dll loaded (see JC2Mod.log)"); else logf_("JC2Mod.dll found but failed to load (error %lu)", GetLastError());
+}
+
 HRESULT WINAPI CreateDXGIFactory(REFIID riid, void **pp)
 {
     if (!load_real() || !r_CreateDXGIFactory) return E_FAIL;
     HRESULT hr = r_CreateDXGIFactory(riid, pp);
     logf_("CreateDXGIFactory -> 0x%08lx", hr);
     if (SUCCEEDED(hr) && pp && *pp) hook_factory(*pp);
+    load_jc2mod();
     return hr;
 }
 HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **pp)
@@ -1708,7 +1720,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.23 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.24 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
