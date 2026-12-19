@@ -1669,13 +1669,6 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT f
             logf_("  timing: %.1f s since start-up; the game created %ld pixel shaders, %.1f s of that in the driver",
                   (double)(now.QuadPart - g_t0.QuadPart) / (double)f.QuadPart, g_psCreated, (double)g_psTicks / (double)f.QuadPart);
         }
-        /* v4.25: the Steam overlay's renderer has been loaded in every nvwgf2um.dll+0xb1c51b crash dump */
-        static BOOL warned;
-        if (!warned && GetModuleHandleA("gameoverlayrenderer.dll")) {
-            warned = TRUE;
-            logf_("WARNING: the Steam overlay is ACTIVE in this game (gameoverlayrenderer.dll loaded). It was loaded in every "
-                  "NVIDIA crash dump (nvwgf2um.dll+0xb1c51b). Turn it off: Steam > Settings > In Game, and Just Cause 2 > Properties > General.");
-        }
     }
     if (GetCurrentThreadId() != g_renderTid) { logf_("render thread: %lu", GetCurrentThreadId()); g_renderTid = GetCurrentThreadId(); }
     if (g_dev && *(void ***)g_dev != g_devVt) {          /* the runtime switched the device to another function table */
@@ -1824,7 +1817,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.29 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.30 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
