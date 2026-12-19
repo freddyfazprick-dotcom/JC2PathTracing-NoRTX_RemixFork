@@ -38,6 +38,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
+    int borderless, lockMouse;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -84,6 +85,8 @@ static void load_config(void)
     cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
     cfg.grain = ini_float(ini, "SensorNoise", "0.25");
     cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
+    cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 1, ini);
+    cfg.lockMouse = GetPrivateProfileIntA("JC2FX", "LockMouse", 1, ini);
     cfg.deband = GetPrivateProfileIntA("JC2FX", "Deband", 1, ini);
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
@@ -1153,8 +1156,41 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
         armed = FALSE; idx++;
     }
 }
+/* v4.15 window fix (game started with /windowed or /borderless): a real borderless window over the whole monitor,
+   taskbar included, and the mouse kept inside it while the game is in front. Runs before the device lock is taken;
+   setters are only called when something is wrong (checked every 30 frames), the move is posted asynchronously. */
+static void window_fix(IDXGISwapChain *sc)
+{
+    static unsigned n; static HWND hwnd; static BOOL clipped, logged;
+    if (!cfg.borderless && !cfg.lockMouse) return;
+    if (!hwnd) { DXGI_SWAP_CHAIN_DESC d; if (SUCCEEDED(IDXGISwapChain_GetDesc(sc, &d))) hwnd = d.OutputWindow; if (!hwnd) return; }
+    BOOL fs = FALSE; IDXGISwapChain_GetFullscreenState(sc, &fs, NULL);
+    if (fs) { if (clipped) { ClipCursor(NULL); clipped = FALSE; } return; }     /* exclusive fullscreen: nothing to fix */
+    MONITORINFO mi; mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    RECT m = mi.rcMonitor;
+    if (cfg.borderless && (n++ % 30) == 0) {
+        LONG st = GetWindowLongA(hwnd, GWL_STYLE);
+        LONG want = (st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) | WS_POPUP;
+        RECT w; GetWindowRect(hwnd, &w);
+        BOOL styleBad = st != want, posBad = w.left != m.left || w.top != m.top || w.right != m.right || w.bottom != m.bottom;
+        if (styleBad) SetWindowLongA(hwnd, GWL_STYLE, want);
+        if (styleBad || posBad) {
+            SetWindowPos(hwnd, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top,
+                         SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+            if (!logged) { logf_("window fix: borderless %ldx%ld over the whole monitor (taskbar covered)", m.right - m.left, m.bottom - m.top); logged = TRUE; }
+        }
+    }
+    if (cfg.lockMouse) {
+        BOOL front = GetForegroundWindow() == hwnd && !IsIconic(hwnd);
+        if (front) { RECT w; GetWindowRect(hwnd, &w); ClipCursor(&w); clipped = TRUE; }
+        else if (clipped) { ClipCursor(NULL); clipped = FALSE; }               /* alt-tab: the mouse is free again */
+    }
+}
+
 static void fx_render(IDXGISwapChain *sc)
 {
+    window_fix(sc);
     /* the game draws from another thread while this runs in Present: hold the device's own multithread lock so the
        game's draw thread waits until JC2FX has captured, drawn and restored the device state (no interleaving) */
     static void *mt; static BOOL triedMt;
@@ -1479,7 +1515,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.14 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.15 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
