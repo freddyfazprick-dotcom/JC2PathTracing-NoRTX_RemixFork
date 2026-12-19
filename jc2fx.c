@@ -636,6 +636,16 @@ static void mul4(const float *a, const float *b, float *o)      /* row-major, ro
     for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++)
         o[r*4+c] = a[r*4+0]*b[0*4+c] + a[r*4+1]*b[1*4+c] + a[r*4+2]*b[2*4+c] + a[r*4+3]*b[3*4+c];
 }
+static BOOL sun_layout_ok(const CBShadow *g)
+{
+    if (!g || g->size < 96) return FALSE;
+    const float *sc = g->data + 12, *sd = g->data + 16, *cp = g->data + 20;
+    float l = sqrtf(sd[0]*sd[0] + sd[1]*sd[1] + sd[2]*sd[2]);
+    if (!(fabsf(l - 1.0f) < 0.02f)) return FALSE;                                     /* a unit direction */
+    if (!(sc[0] >= 0 && sc[1] >= 0 && sc[2] >= 0 && sc[0] + sc[1] + sc[2] < 100.0f)) return FALSE;   /* a plausible light colour */
+    float dx = cp[0] - cam.campos[0], dy = cp[1] - cam.campos[1], dz = cp[2] - cam.campos[2];
+    return dx*dx + dy*dy + dz*dz < 4.0f;                                               /* followed by this frame's camera position */
+}
 static void try_capture(void)
 {
     if (cam.frame == g_frameNo + 1 || cam.tries > 96) return;     /* one camera per frame, bounded effort */
@@ -660,14 +670,23 @@ static void try_capture(void)
     cam.tanHalf = 1.0f / p11; cam.aspect = p11 / p00; cam.nearZ = vp[14];
     memcpy(cam.vp, vp, sizeof vp);
     cam.valid = TRUE; cam.frame = g_frameNo + 1;
-    CBShadow *g = cb_find(g_psCB0, FALSE);                         /* pixel-shader globals: cb0[3] sun colour, cb0[4] sun direction */
-    if (g && g->size >= 80) {
+    /* v4.18 sun: JC2's lit pixel shaders read cb0[3] = sun colour, cb0[4] = sun direction, cb0[5] = camera position.
+       The buffer bound last on some thread is often not that one, so every shadowed constant buffer is searched (at most
+       once per frame) for that exact layout: a unit direction followed by the camera position just captured above. */
+    static ID3D10Buffer *sunBuf; static unsigned long long scanFrame = ~0ull;
+    CBShadow *g = sunBuf ? cb_find(sunBuf, FALSE) : NULL;
+    if (!sun_layout_ok(g) && scanFrame != g_frameNo) {
+        scanFrame = g_frameNo; g = NULL;
+        LOCK();
+        for (unsigned i = 0; g_cbs && i < CB_SLOTS; i++) if (g_cbs[i].buf && sun_layout_ok(&g_cbs[i])) { g = &g_cbs[i]; break; }
+        UNLOCK();
+        if (g && g->buf != sunBuf) { sunBuf = g->buf; logf_("engine link: sun found in a game constant buffer (%u bytes)", g->size); }
+    }
+    if (sun_layout_ok(g)) {
         const float *sc = g->data + 12, *sd = g->data + 16;
         float l = sqrtf(sd[0]*sd[0] + sd[1]*sd[1] + sd[2]*sd[2]);
-        if (fabsf(l - 1.0f) < 0.05f && sc[0] >= 0 && sc[1] >= 0 && sc[2] >= 0 && sc[0] + sc[1] + sc[2] < 1000.0f) {
-            for (int i = 0; i < 3; i++) { cam.sun[i] = -sd[i] / l; cam.sunCol[i] = sc[i]; }   /* direction toward the sun */
-            cam.sunValid = TRUE;
-        }
+        for (int i = 0; i < 3; i++) { cam.sun[i] = -sd[i] / l; cam.sunCol[i] = sc[i]; }   /* direction toward the sun */
+        cam.sunValid = TRUE;
     }
 }
 
@@ -1516,7 +1535,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.17 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.18 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
