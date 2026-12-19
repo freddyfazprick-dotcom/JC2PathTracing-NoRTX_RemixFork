@@ -341,12 +341,78 @@ static void forget_texture(ID3D10Texture2D *t)
 
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D_inner(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out);
 static volatile BOOL g_msaaDepth;
+/* v4.29 texture data guard. Every crash dump since Update 28 (nvwgf2um.dll+0xb1c51b on Windows' Direct3D,
+   ucrtbase memcpy inside DXVK) is the graphics layer reading past the end of the pixel data the game hands to
+   CreateTexture2D: the game declares a bigger texture than the data it supplies. Before each call the source of every
+   mip level is checked against the process memory map; if a level runs into memory that is not there, it is copied
+   into a buffer of the right size (the missing tail zero-filled) and the texture is logged, so the game never crashes
+   on it and we learn which texture it is. */
+static UINT fmt_block(DXGI_FORMAT f, UINT *bw)      /* bytes per block (BC) or per pixel; *bw = block width */
+{
+    *bw = 4;
+    switch (f) {
+        case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM: return 8;
+        case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM: return 16;
+        default: break;
+    }
+    *bw = 1;
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R32G32_FLOAT: return 8;
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: return 4;
+        case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM: return 2;
+        case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_A8_UNORM: return 1;
+        default: return 0;
+    }
+}
+static size_t readable_from(const void *p, size_t want)
+{
+    size_t have = 0; const char *q = p;
+    while (have < want) {
+        MEMORY_BASIC_INFORMATION mb;
+        if (!VirtualQuery(q + have, &mb, sizeof mb) || mb.State != MEM_COMMIT || (mb.Protect & (PAGE_NOACCESS | PAGE_GUARD))) break;
+        have += (size_t)((const char *)mb.BaseAddress + mb.RegionSize - (q + have));
+    }
+    return have < want ? have : want;
+}
+static volatile LONG g_texGuardHits;
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
 {
+    D3D10_SUBRESOURCE_DATA fixed[64]; void *tmp[64]; int ntmp = 0;
+    UINT bw, bb = d ? fmt_block(d->Format, &bw) : 0, nsub = d ? d->MipLevels * d->ArraySize : 0;
+    if (init && d && bb && d->MipLevels && nsub <= 64 && !g_inFx) {
+        for (UINT i = 0; i < nsub; i++) {
+            fixed[i] = init[i];
+            UINT mip = i % d->MipLevels;
+            UINT w = d->Width >> mip, h = d->Height >> mip; if (!w) w = 1; if (!h) h = 1;
+            UINT rows = (h + bw - 1) / bw, rowBytes = ((w + bw - 1) / bw) * bb;
+            if (!init[i].pSysMem) continue;
+            size_t need = (size_t)init[i].SysMemPitch * (rows - 1) + rowBytes;
+            size_t have = readable_from(init[i].pSysMem, need);
+            if (have < need) {
+                void *b = calloc(1, need);
+                if (!b) continue;
+                memcpy(b, init[i].pSysMem, have);
+                fixed[i].pSysMem = b; tmp[ntmp++] = b;
+                LONG n = InterlockedIncrement(&g_texGuardHits);
+                if (n <= 40) logf_("texture guard: %ux%u format %d, %u mips, array %u: level %u has only %lu of %lu bytes - padded (would have crashed)",
+                                   d->Width, d->Height, d->Format, d->MipLevels, d->ArraySize, mip, (unsigned long)have, (unsigned long)need);
+            }
+        }
+        if (ntmp) init = fixed;
+    }
     LOCK();                                   /* loader threads create textures while the render thread reads the list */
     int before = g_ndepth;
     HRESULT hr = h_CreateTex2D_inner(dev, d, init, out);
     UNLOCK();
+    for (int i = 0; i < ntmp; i++) free(tmp[i]);
     if (SUCCEEDED(hr) && out && *out && g_ndepth == before) forget_texture(*out);
     return hr;
 }
@@ -1758,7 +1824,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.28 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.29 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
