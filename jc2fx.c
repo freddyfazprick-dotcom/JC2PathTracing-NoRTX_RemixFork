@@ -38,7 +38,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse;
+    int borderless, lockMouse, hueTM;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -77,15 +77,16 @@ static void load_config(void)
     cfg.aerial = ini_float(ini, "AerialPerspective", "1.0");
     cfg.glare = ini_float(ini, "EyeGlare", "1.0");
     cfg.adapt = ini_float(ini, "EyeAdaptation", "0.0");      /* the engine adapts already (v11): no double adaptation */
-    cfg.night = ini_float(ini, "NightVision", "1.0");
-    cfg.chroma = ini_float(ini, "ColourAdaptation", "0.5");
+    cfg.night = ini_float(ini, "NightVision", "0.35");
+    cfg.chroma = ini_float(ini, "ColourAdaptation", "0.0");   /* off: white balance must not depend on the view */
     cfg.aa = GetPrivateProfileIntA("JC2FX", "AntiAliasing", 1, ini);
     cfg.shafts = ini_float(ini, "SunShafts", "0.5");
     cfg.depthFallback = GetPrivateProfileIntA("JC2FX", "DepthAtPresent", 1, ini);
     cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
     cfg.grain = ini_float(ini, "SensorNoise", "0.25");
     cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
-    cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 1, ini);
+    cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 0, ini);
+    cfg.hueTM = GetPrivateProfileIntA("JC2FX", "StableColour", 1, ini);
     cfg.lockMouse = GetPrivateProfileIntA("JC2FX", "LockMouse", 1, ini);
     cfg.deband = GetPrivateProfileIntA("JC2FX", "Deband", 1, ini);
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
@@ -1291,7 +1292,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cam.prevVP[4], cam.prevVP[5], cam.prevVP[6], cam.prevVP[7],
                         cam.prevVP[8], cam.prevVP[9], cam.prevVP[10], cam.prevVP[11],
                         cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
-                        (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, 0.0f,
+                        (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, (float)cfg.hueTM,
                         fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN };
         memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
@@ -1515,7 +1516,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.15 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.16 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

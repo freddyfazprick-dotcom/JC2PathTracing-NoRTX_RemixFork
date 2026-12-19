@@ -41,6 +41,17 @@ float3 TM(float3 x)
     float3 sh = FOX_A + (1.0 - FOX_A) * (1.0 - exp(-(x - FOX_A) / (1.0 - FOX_A)));
     return x < FOX_A ? x : sh;
 }
+// Hue-preserving tone mapping: the curve is applied to luminance and every channel is scaled by the same factor, so
+// exposure changes never shift hue or saturation. Only colours brighter than display white roll toward white.
+float3 TMHue(float3 x)
+{
+    x = max(x, 0.0);
+    float L = Luma(x), Lt = TM(L.xxx).x;
+    float3 c = x * (Lt / max(L, 1e-5));
+    float m = max(c.r, max(c.g, c.b));
+    float w = m > 1.0 ? saturate((m - 1.0) / max(m - Lt, 1e-5)) : 0.0;
+    return saturate(lerp(c, Lt.xxx, w));
+}
 float3 InvTM(float3 c)
 {
     c = clamp(c, 0.0, 0.999);
@@ -463,6 +474,7 @@ float4 PS_Adapt(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float ww = min(l, 1.0) * pow(saturate(1.0 - sat), 4.0) * (l < 2.0 ? 1.0 : 0.0);   // bright neutral surfaces, not the sun itself
         wp += c * ww; wpw += ww;
     }
+    float logAvgNow = logSum / wSum;
     if (px1)
     {
         // illuminant: only updated when enough bright neutral surfaces are in view (confidence), and over ~30 s, so it
@@ -471,7 +483,8 @@ float4 PS_Adapt(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         ill /= max(Luma(ill), 1e-4);
         float conf = saturate(wpw / (wSum * 0.02 + 1e-4));
         float k = (1.0 - exp(-dt / 30.0)) * conf;
-        return float4(first ? float3(1, 1, 1) : lerp(prev.rgb, ill, k), 1);
+        float slow = first ? logAvgNow : lerp(prev.a, logAvgNow, 1.0 - exp(-dt / 30.0));   // 30 s average log luminance
+        return float4(first ? float3(1, 1, 1) : lerp(prev.rgb, ill, k), slow);
     }
     float logAvg = logSum / wSum;
     // asymmetric temporal response: light adaptation ~0.5 s, dark adaptation ~6 s (cone phase of the dark-adaptation curve)
@@ -589,7 +602,8 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     //    softens (rods pool over larger receptive fields)
     if (g_phys2.y > 0.0)
     {
-        float night = saturate(1.0 - (log10(max(Lavg, 1e-5)) + 2.52) / 1.12) * g_phys2.y;   // Lavg 0.003 -> full, 0.04 -> none
+        float Lslow = exp(t2.SampleLevel(sPoint, float2(0.5, 0.5), 0).a);         // 30 s average: time of day, not the view
+        float night = saturate(1.0 - (log10(max(Lslow, 1e-5)) + 2.52) / 1.12) * g_phys2.y;   // Lavg 0.003 -> full, 0.04 -> none
         if (dbg == 8) return float4(night.xxx, 1);
         if (night > 0.001)
         {
@@ -619,7 +633,7 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float cosT = rsqrt(1.0 + dot(n, n));
     hdr *= lerp(1.0, cosT * cosT * cosT * cosT, g_fx.w);
 
-    float3 outc = ToGamma(TM(hdr));
+    float3 outc = ToGamma(g_link.w > 0.5 ? TMHue(hdr) : TM(hdr));
     // 6. colour grading: a film/camera look table (3D LUT from JC2FX_LUT.cube) on the display image
     if (g_fox.x > 0.0 && g_fox.w >= 2.0)
     {
