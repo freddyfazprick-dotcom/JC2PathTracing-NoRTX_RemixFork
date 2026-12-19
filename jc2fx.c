@@ -40,7 +40,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -97,7 +97,8 @@ static void load_config(void)
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
     cfg.contact = ini_float(ini, "ContactShadows", "0.6");
     cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 4, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
-    cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "3.0");
+    cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
+    cfg.targetFps = ini_float(ini, "TargetFPS", "60");
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
@@ -1042,8 +1043,10 @@ static BOOL rt_create(RT *r, UINT w, UINT h, DXGI_FORMAT f, UINT mips)
     return TRUE;
 }
 
+static void gq_release(void);
 static void fx_release(void)
 {
+    gq_release();                     /* v4.31 timing queries hold the device: release them with it */
     for (int i = 0; i < 2; i++) if (g_fbStage[i]) { ID3D10Texture2D_Release(g_fbStage[i]); g_fbStage[i] = NULL; }
     g_fbPending = -1; g_fbValid = FALSE;
 #define REL(x) if (fx.x) { IUnknown_Release((IUnknown *)fx.x); fx.x = NULL; }
@@ -1446,24 +1449,42 @@ static void fx_render(IDXGISwapChain *sc)
     fx_render_inner(sc);
     if (mt) ((PFN_Lock)(*(void ***)mt)[4])(mt);       /* Leave */
 }
-/* v4.31 frame budget, in the spirit of Fox Engine: the CPU reads back what JC2FX costs on the GPU every frame (timestamp
-   queries, read a few frames late so nothing ever waits) and decides how much work the next frames get. Light-bounce
-   rays are the expensive, temporally accumulated part, so they are what scales: over budget -> fewer rays (the 16-frame
-   accumulation hides it), comfortably under -> back up to GIRays. Frame-time statistics go into the log. */
+/* v4.31 frame budget, in the spirit of Fox Engine: the CPU measures every frame and decides how much work the next
+   frames get. JC2FX reads back its own GPU time (timestamp queries, read a few frames late so nothing ever waits) and
+   the game's frame time. Light-bounce rays are the expensive, temporally accumulated part, so they are what scales:
+   when frames miss TargetFPS and JC2FX is a real share of the frame, rays step down (the 16-frame accumulation hides
+   it); when the target is met again they step back up, after a hold-off that doubles each time it had to step down,
+   so it settles instead of flipping. GPUBudgetMs (optional) is a hard cap on JC2FX's own GPU time. */
 #define GQ_N 6
 static struct { ID3D10Query *dis, *a, *b; int state; } g_gq[GQ_N];
 static int g_gqi, g_gqOk = -1;
 static float g_gpuMs = -1.0f, g_gpuMsMax, g_raysNow = 4.0f;
-static double g_ftSum, g_ftWorst; static unsigned g_ftN, g_ftSlow, g_budgetDown, g_budgetUp;
+static double g_ftSum, g_ftWorst, g_winSum; static unsigned g_ftN, g_ftSlow, g_winN, g_budgetDown, g_budgetUp;
+static unsigned long long g_holdUntil, g_holdFrames = 600;
+static double g_downAvg; static BOOL g_checkGain; static unsigned g_noGain;
+static void gq_release(void)
+{
+    for (int i = 0; i < GQ_N; i++) {
+        if (g_gq[i].dis) ID3D10Query_Release(g_gq[i].dis);
+        if (g_gq[i].a) ID3D10Query_Release(g_gq[i].a);
+        if (g_gq[i].b) ID3D10Query_Release(g_gq[i].b);
+        g_gq[i].dis = g_gq[i].a = g_gq[i].b = NULL; g_gq[i].state = 0;
+    }
+    g_gqi = 0; g_gqOk = -1; g_gpuMs = -1.0f;
+}
 static void gq_init(void)
 {
     if (g_gqOk >= 0) return;
-    g_gqOk = 1; g_raysNow = (float)cfg.giRays;
+    static BOOL raysSet;
+    if (!raysSet) { raysSet = TRUE; g_raysNow = (float)cfg.giRays; }   /* keep the learned level across resizes */
+    g_gqOk = 1;
     D3D10_QUERY_DESC qd = { D3D10_QUERY_TIMESTAMP_DISJOINT, 0 }, qt = { D3D10_QUERY_TIMESTAMP, 0 };
     for (int i = 0; i < GQ_N && g_gqOk; i++)
         if (FAILED(ID3D10Device_CreateQuery(fx.dev, &qd, &g_gq[i].dis)) || FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].a)) ||
             FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].b))) g_gqOk = 0;
-    logf_("frame budget: %s (GPUBudgetMs %.1f, GIRays up to %d)", g_gqOk ? "GPU timing on" : "GPU timing NOT available - fixed GIRays", cfg.budgetMs, cfg.giRays);
+    if (!g_gqOk) gq_release(), g_gqOk = 0;
+    logf_("frame budget: target %.0f fps, GI rays up to %d, JC2FX GPU timing %s%s", cfg.targetFps, cfg.giRays, g_gqOk ? "on" : "NOT available",
+          cfg.budgetMs > 0 ? " (hard cap GPUBudgetMs on)" : "");
 }
 static void gq_collect(void)
 {
@@ -1496,19 +1517,45 @@ static void gq_end(void)
     ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].b);
     ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].dis);
     g_gq[g_gqi].state = 2; g_gqi = (g_gqi + 1) % GQ_N;
-    /* the controller: decide every 30 frames, with a dead band so it never oscillates */
-    if (fx.frames % 30 == 0 && g_gpuMs > 0 && cfg.budgetMs > 0) {
-        if (g_gpuMs > cfg.budgetMs && g_raysNow > 1.0f) { g_raysNow -= 1.0f; g_budgetDown++; }
-        else if (g_gpuMs < cfg.budgetMs * 0.6f && g_raysNow < (float)cfg.giRays) { g_raysNow += 1.0f; g_budgetUp++; }
+}
+static void budget_decide(void)
+{
+    if (g_winN < 30) return;
+    double avg = g_winSum / g_winN, target = cfg.targetFps > 1.0f ? 1.0 / cfg.targetFps : 0.0;
+    g_winSum = 0; g_winN = 0;
+    BOOL slow = target > 0 && avg > target * 1.08;                       /* 8 % margin: vsync jitter is not "slow" */
+    BOOL fxMatters = g_gpuMs < 0 || g_gpuMs > avg * 1000.0 * 0.10;        /* JC2FX is at least a tenth of the frame */
+    BOOL overCap = cfg.budgetMs > 0 && g_gpuMs > cfg.budgetMs;
+    if (g_checkGain) {                                                    /* judge the last step down */
+        g_checkGain = FALSE;
+        if (!overCap && avg > g_downAvg * 0.97) {                         /* < 3 % faster: JC2FX was not the limit */
+            g_raysNow += 1.0f; g_noGain++;                                /* give the quality back and wait */
+            g_holdUntil = fx.frames + g_holdFrames;
+            if (g_holdFrames < 7200) g_holdFrames *= 2;
+            return;
+        }
+    }
+    if ((slow && fxMatters && fx.frames >= g_holdUntil) || overCap) {
+        if (g_raysNow > 1.0f) {
+            g_raysNow -= 1.0f; g_budgetDown++;
+            g_downAvg = avg; g_checkGain = !overCap;
+            g_holdUntil = fx.frames + g_holdFrames;
+            if (g_holdFrames < 7200) g_holdFrames *= 2;                   /* settle: 10 s, 20 s, 40 s ... 2 min */
+        }
+    } else if (!slow && avg <= target * 1.02 + 1e-9 && g_raysNow < (float)cfg.giRays && fx.frames >= g_holdUntil &&
+               !(cfg.budgetMs > 0 && g_gpuMs > cfg.budgetMs * 0.8f)) {
+        g_raysNow += 1.0f; g_budgetUp++;
     }
 }
 static void frame_stats(float dt)
 {
     if (dt <= 0 || dt > 1.0f) return;                /* loading screens and pauses are not frames */
     g_ftSum += dt; g_ftN++; if (dt > g_ftWorst) g_ftWorst = dt; if (dt > 1.0 / 30.0) g_ftSlow++;
+    g_winSum += dt; g_winN++;
+    if (fx.frames % 30 == 0) budget_decide();
     if (DIAG_FRAME(fx.frames) && g_ftN) {
-        logf_("performance: %.1f fps average, slowest frame %.1f ms, %u frames slower than 30 fps (of %u); JC2FX GPU time %.2f ms (peak %.2f), GI rays now %.0f of %d (budget %.1f ms: %u steps down, %u up)",
-              g_ftN / g_ftSum, g_ftWorst * 1000.0, g_ftSlow, g_ftN, g_gpuMs, g_gpuMsMax, g_raysNow, cfg.giRays, cfg.budgetMs, g_budgetDown, g_budgetUp);
+        logf_("performance: %.1f fps average, slowest frame %.1f ms, %u frames slower than 30 fps (of %u); JC2FX GPU time %.2f ms (peak %.2f), GI rays now %.0f of %d (target %.0f fps: %u steps down, %u up, %u undone - the game itself was the limit)",
+              g_ftN / g_ftSum, g_ftWorst * 1000.0, g_ftSlow, g_ftN, g_gpuMs, g_gpuMsMax, g_raysNow, cfg.giRays, cfg.targetFps, g_budgetDown, g_budgetUp, g_noGain);
         g_ftSum = 0; g_ftN = 0; g_ftWorst = 0; g_ftSlow = 0; g_gpuMsMax = 0;
     }
 }
