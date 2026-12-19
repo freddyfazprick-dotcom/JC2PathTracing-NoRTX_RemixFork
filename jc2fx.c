@@ -1029,7 +1029,19 @@ static void set_common_state(void)
     ID3D10Device_PSSetConstantBuffers(fx.dev, 0, 1, &fx.cb);
 }
 
+static void *volatile g_mt;     /* the device's ID3D10Multithread (its lock is a recursive critical section) */
+static void depth_snapshot_locked(DepthTex *m);
+/* v4.14: snapshots run inside the game's depth-clear call, on one of its seven draw threads. Hold the device lock for the
+   whole capture/copy/restore so no other thread's commands land in the middle of it (crash in d3d11 on a draw thread). */
 static void depth_snapshot(DepthTex *m)
+{
+    typedef void (STDMETHODCALLTYPE *PFN_MtLock)(void *);
+    void *mt = g_mt;
+    if (mt) ((PFN_MtLock)(*(void ***)mt)[3])(mt);
+    depth_snapshot_locked(m);
+    if (mt) ((PFN_MtLock)(*(void ***)mt)[4])(mt);
+}
+static void depth_snapshot_locked(DepthTex *m)
 {
     if (!fx.ready || !fx.effects || cfg.mode != 2 || !m) return;
     if (fx.snapTex != m->tex || !fx.snapSrcSRV) {
@@ -1153,7 +1165,7 @@ static void fx_render(IDXGISwapChain *sc)
             void *m = NULL;
             if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)d, &IID_MT_, &m)) && m) {
                 typedef BOOL (STDMETHODCALLTYPE *PFN_GetMT)(void *);
-                mt = m;
+                mt = m; g_mt = m;
                 logf_("device multithread lock acquired (protection %s)", ((PFN_GetMT)(*(void ***)m)[6])(m) ? "on" : "OFF");
             } else logf_("device multithread lock not available");
             ID3D10Device_Release(d);
@@ -1467,7 +1479,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.13 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.14 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
