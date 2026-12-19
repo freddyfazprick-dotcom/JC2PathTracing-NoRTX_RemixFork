@@ -40,7 +40,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache; float emissiveGI, specOcc;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -100,6 +100,7 @@ static void load_config(void)
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
+    cfg.vulkan = GetPrivateProfileIntA("JC2FX", "Vulkan", 1, ini);
     if (!cfg.depth) cfg.gi = cfg.refl = 0;
     logf_("config: Mode=%d GI=%d Reflections=%d Depth=%d Sharpen=%.2f Vignette=%.2f GIStrength=%.2f AOStrength=%.2f "
           "RayLength=%.1f Thickness=%.2f ReflStrength=%.2f DepthNear=%.2f FOV=%.1f TemporalMax=%.0f Debug=%d",
@@ -129,6 +130,19 @@ static BOOL load_real(void)
 {
     if (g_real) return TRUE;
     char path[MAX_PATH]; GetSystemDirectoryA(path, MAX_PATH); strcat(path, "\\dxgi.dll");
+    /* v4.28 Vulkan: with DXVK installed (d3d10core.dll + d3d11.dll next to the game, DXVK's dxgi.dll in the dxvk
+       subfolder) JC2FX sits on top of DXVK's DXGI instead of Windows', so the whole game renders through Vulkan.
+       All three parts must be there; otherwise Windows' Direct3D is used as before. */
+    if (cfg.vulkan) {
+        char exe[MAX_PATH] = "", gdir[MAX_PATH], a[MAX_PATH], b[MAX_PATH], c[MAX_PATH];
+        GetModuleFileNameA(NULL, exe, MAX_PATH); strcpy(gdir, exe); char *sl = strrchr(gdir, '\\'); if (sl) *sl = 0;
+        snprintf(a, sizeof a, "%s\\dxvk\\dxgi.dll", g_dir); snprintf(b, sizeof b, "%s\\d3d10core.dll", gdir); snprintf(c, sizeof c, "%s\\d3d11.dll", gdir);
+        BOOL ha = GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES, hb = GetFileAttributesA(b) != INVALID_FILE_ATTRIBUTES, hc = GetFileAttributesA(c) != INVALID_FILE_ATTRIBUTES;
+        if (ha && hb && hc) { strcpy(path, a); logf_("renderer: Vulkan (DXVK) - DXGI from %s", a); }
+        else if (ha || hb || hc) logf_("renderer: Vulkan requested but DXVK is incomplete (dxvk\\dxgi.dll %s, d3d10core.dll %s, d3d11.dll %s) - using Windows Direct3D",
+                                      ha ? "ok" : "MISSING", hb ? "ok" : "MISSING", hc ? "ok" : "MISSING");
+        else logf_("renderer: Direct3D 10 (Windows) - DXVK not installed");
+    } else logf_("renderer: Direct3D 10 (Windows) - Vulkan=0 in JC2FX.ini");
     g_real = LoadLibraryA(path);
     if (!g_real) { logf_("FATAL: could not load %s (error %lu)", path, GetLastError()); return FALSE; }
 #define RES(name) p_##name = (void *)GetProcAddress(g_real, #name);
@@ -139,6 +153,7 @@ static BOOL load_real(void)
     r_CreateDXGIFactory1 = (PFN_CreateFactory)GetProcAddress(g_real, "CreateDXGIFactory1");
     r_CreateDXGIFactory2 = (PFN_CreateFactory2)GetProcAddress(g_real, "CreateDXGIFactory2");
     logf_("loaded real %s", path);
+    if (!p_DXGID3D10CreateDevice) logf_("  (this DXGI has no DXGID3D10CreateDevice - normal for DXVK)");
     return TRUE;
 }
 
@@ -1743,7 +1758,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.27 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.28 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
