@@ -43,6 +43,7 @@ static struct {
     float lutStrength, grain, lensCA;
     int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps; int gtao;
 } cfg;
+static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
 
 static void logf_(const char *fmt, ...)
 {
@@ -65,7 +66,7 @@ static void load_config(void)
     cfg.gi = GetPrivateProfileIntA("JC2FX", "GI", 1, ini);
     cfg.refl = GetPrivateProfileIntA("JC2FX", "Reflections", 1, ini);
     cfg.depth = GetPrivateProfileIntA("JC2FX", "Depth", 1, ini);
-    cfg.debug = GetPrivateProfileIntA("JC2FX", "Debug", 0, ini);
+    cfg.debug = GetPrivateProfileIntA("JC2FX", "Debug", 0, ini); g_dbgView = cfg.debug;
     cfg.sharpen = ini_float(ini, "Sharpen", "0.6");
     cfg.vignette = ini_float(ini, "Vignette", "0.0");
     cfg.giStrength = ini_float(ini, "GIStrength", "0.5");
@@ -1362,10 +1363,78 @@ static BOOL read_tex(ID3D10Texture2D *src, const char *path, UINT bpp)
     ID3D10Texture2D_Release(st);
     return ok;
 }
+/* v4.33 PNG next to each raw capture: RGB, uncompressed deflate ("stored" blocks), so no compression library is
+   needed and any image viewer opens it. ~6 MB at 1920x1080. */
+static unsigned png_crc(unsigned c, const unsigned char *b, size_t n)
+{
+    static unsigned t[256]; static int ready;
+    if (!ready) { for (unsigned i = 0; i < 256; i++) { unsigned x = i; for (int k = 0; k < 8; k++) x = x & 1 ? 0xEDB88320u ^ (x >> 1) : x >> 1; t[i] = x; } ready = 1; }
+    for (size_t i = 0; i < n; i++) c = t[(c ^ b[i]) & 0xFF] ^ (c >> 8);
+    return c;
+}
+static void png_be32(unsigned char *o, unsigned v) { o[0] = (unsigned char)(v >> 24); o[1] = (unsigned char)(v >> 16); o[2] = (unsigned char)(v >> 8); o[3] = (unsigned char)v; }
+static void png_chunk(FILE *f, const char *type, const unsigned char *data, unsigned len)
+{
+    unsigned char h[8]; png_be32(h, len); memcpy(h + 4, type, 4); fwrite(h, 1, 8, f);
+    if (len) fwrite(data, 1, len, f);
+    unsigned c = png_crc(0xFFFFFFFFu, (const unsigned char *)type, 4); c = png_crc(c, data, len) ^ 0xFFFFFFFFu;
+    unsigned char t[4]; png_be32(t, c); fwrite(t, 1, 4, f);
+}
+static BOOL raw_to_png(const char *rawPath, const char *pngPath, UINT w, UINT h)
+{
+    size_t row = (size_t)w * 3 + 1, total = row * h;
+    FILE *in = fopen(rawPath, "rb"); if (!in) return FALSE;
+    unsigned char *px = (unsigned char *)malloc((size_t)w * 4), *img = (unsigned char *)malloc(total);
+    if (!px || !img) { free(px); free(img); fclose(in); return FALSE; }
+    BOOL ok = TRUE;
+    for (UINT y = 0; y < h && ok; y++) {
+        if (fread(px, 4, w, in) != w) { ok = FALSE; break; }
+        unsigned char *o = img + row * y; *o++ = 0;                 /* filter: none */
+        for (UINT x = 0; x < w; x++) { o[0] = px[x * 4]; o[1] = px[x * 4 + 1]; o[2] = px[x * 4 + 2]; o += 3; }
+    }
+    fclose(in); free(px);
+    if (!ok) { free(img); return FALSE; }
+    size_t nblk = (total + 65534) / 65535, zlen = 2 + total + nblk * 5 + 4;
+    unsigned char *z = (unsigned char *)malloc(zlen);
+    if (!z) { free(img); return FALSE; }
+    size_t zp = 0; z[zp++] = 0x78; z[zp++] = 0x01;
+    unsigned a = 1, b = 0;
+    for (size_t i = 0; i < total; i++) { a = (a + img[i]) % 65521u; b = (b + a) % 65521u; }
+    for (size_t off = 0; off < total; off += 65535) {
+        unsigned n = (unsigned)(total - off < 65535 ? total - off : 65535);
+        z[zp++] = off + n >= total ? 1 : 0;                         /* BFINAL on the last block, BTYPE 00 = stored */
+        z[zp++] = (unsigned char)n; z[zp++] = (unsigned char)(n >> 8);
+        z[zp++] = (unsigned char)~n; z[zp++] = (unsigned char)(~n >> 8);
+        memcpy(z + zp, img + off, n); zp += n;
+    }
+    png_be32(z + zp, (b << 16) | a); zp += 4;
+    free(img);
+    FILE *f = fopen(pngPath, "wb");
+    if (!f) { free(z); return FALSE; }
+    static const unsigned char sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    fwrite(sig, 1, 8, f);
+    unsigned char ih[13]; png_be32(ih, w); png_be32(ih + 4, h); ih[8] = 8; ih[9] = 2; ih[10] = 0; ih[11] = 0; ih[12] = 0;
+    png_chunk(f, "IHDR", ih, 13);
+    png_chunk(f, "IDAT", z, (unsigned)zp);
+    png_chunk(f, "IEND", NULL, 0);
+    BOOL good = !ferror(f); fclose(f); free(z);
+    return good;
+}
 static void capture_frame(IDXGISwapChain *sc, int stage)
 {
     static int idx; static BOOL armed, keyWas;
     if (stage == 0) {
+        {   /* v4.33 F10 cycles the debug views in game: off -> AO -> bent normals -> reflection occlusion -> GI -> reflections -> off */
+            static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 3, 5 };
+            static const char *names[] = { "off (normal picture)", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "3 = light bounce (GI)", "5 = reflections" };
+            BOOL f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+            if (f10 && !f10Was) {
+                int i = 0; for (int k = 0; k < 6; k++) if (views[k] == g_dbgView) i = k;
+                i = (i + 1) % 6; g_dbgView = views[i];
+                logf_("debug view (F10): %s", names[i]);
+            }
+            f10Was = f10;
+        }
         BOOL down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
         if (down && !keyWas) armed = TRUE;                   /* one capture per key press */
         keyWas = down;
@@ -1375,6 +1444,7 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
     snprintf(base, sizeof base, "%s\\JC2FX_capture_%03d", g_dir, idx);
     if (stage == 0) {
         snprintf(p, sizeof p, "%s_scene_rgba8.raw", base); BOOL a = read_tex(fx.scene, p, 4);
+        if (a) { char q[MAX_PATH + 32]; snprintf(q, sizeof q, "%s_scene.png", base); raw_to_png(p, q, fx.w, fx.h); }
         snprintf(p, sizeof p, "%s_depth_r32f.raw", base); BOOL b = g_snapValid && read_tex(fx.rt[RT_DEPTH].tex, p, 4);
         snprintf(p, sizeof p, "%s.txt", base); FILE *f = fopen(p, "w");
         if (f) {
@@ -1387,7 +1457,9 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
     } else {
         ID3D10Texture2D *bb = NULL;
         if (SUCCEEDED(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) {
-            snprintf(p, sizeof p, "%s_final_rgba8.raw", base); read_tex(bb, p, 4); ID3D10Texture2D_Release(bb);
+            snprintf(p, sizeof p, "%s_final_rgba8.raw", base);
+            if (read_tex(bb, p, 4)) { char q[MAX_PATH + 32]; snprintf(q, sizeof q, "%s_final.png", base); raw_to_png(p, q, fx.w, fx.h); }
+            ID3D10Texture2D_Release(bb);
         }
         armed = FALSE; idx++;
     }
@@ -1453,6 +1525,13 @@ static void fx_render(IDXGISwapChain *sc)
     typedef void (STDMETHODCALLTYPE *PFN_Lock)(void *);
     if (mt) ((PFN_Lock)(*(void ***)mt)[3])(mt);       /* Enter */
     { static unsigned long long hf; hf++; if (hf % 10 == 0 && (hf < 1200 || hf % 3600 == 0)) heal_hooks(); }
+    {   /* v4.33 Numpad 8: all JC2FX effects off / on, for a quick before-and-after (off = the game's own picture) */
+        static BOOL was, off;
+        BOOL down = (GetAsyncKeyState(VK_NUMPAD8) & 0x8000) != 0;
+        if (down && !was) { off = !off; logf_("effects %s (Numpad 8)", off ? "OFF - the game's own picture" : "ON"); }
+        was = down;
+        if (off) { if (mt) ((PFN_Lock)(*(void ***)mt)[4])(mt); return; }
+    }
     fx_render_inner(sc);
     if (mt) ((PFN_Lock)(*(void ***)mt)[4])(mt);       /* Leave */
 }
@@ -1634,7 +1713,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cl ? cam.nearZ : cfg.nearPlane, 2000.0f,
                         cfg.giStrength, cfg.aoStrength, cfg.rayLength, cfg.thickness,
                         (float)(fx.frames % 100000), cfg.reflStrength, cfg.sharpen, cfg.vignette,
-                        (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)cfg.debug,
+                        (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)g_dbgView,
                         cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt,
                         dt, cfg.night, cfg.chroma, (float)live,
                         (float)cfg.aa, cfg.shafts, (float)cfg.deband, g_raysNow,
@@ -1944,7 +2023,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.32 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.33 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
