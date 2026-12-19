@@ -65,7 +65,7 @@ static void load_config(void)
     cfg.debug = GetPrivateProfileIntA("JC2FX", "Debug", 0, ini);
     cfg.sharpen = ini_float(ini, "Sharpen", "0.6");
     cfg.vignette = ini_float(ini, "Vignette", "0.0");
-    cfg.giStrength = ini_float(ini, "GIStrength", "0.9");
+    cfg.giStrength = ini_float(ini, "GIStrength", "0.5");
     cfg.aoStrength = ini_float(ini, "AOStrength", "0.7");
     cfg.rayLength = ini_float(ini, "RayLength", "6.0");
     cfg.thickness = ini_float(ini, "Thickness", "0.6");
@@ -74,8 +74,8 @@ static void load_config(void)
     cfg.fov = ini_float(ini, "FOV", "60");
     cfg.temporalMax = ini_float(ini, "TemporalMax", "16");
     cfg.visibility = ini_float(ini, "VisibilityKm", "60");
-    cfg.aerial = ini_float(ini, "AerialPerspective", "1.0");
-    cfg.glare = ini_float(ini, "EyeGlare", "1.0");
+    cfg.aerial = ini_float(ini, "AerialPerspective", "0.0");
+    cfg.glare = ini_float(ini, "EyeGlare", "0.5");
     cfg.adapt = ini_float(ini, "EyeAdaptation", "0.0");      /* the engine adapts already (v11): no double adaptation */
     cfg.night = ini_float(ini, "NightVision", "0.35");
     cfg.chroma = ini_float(ini, "ColourAdaptation", "0.0");   /* off: white balance must not depend on the view */
@@ -1516,7 +1516,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.16 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.17 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
