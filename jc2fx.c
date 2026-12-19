@@ -66,10 +66,10 @@ static void load_config(void)
     cfg.sharpen = ini_float(ini, "Sharpen", "0.6");
     cfg.vignette = ini_float(ini, "Vignette", "0.0");
     cfg.giStrength = ini_float(ini, "GIStrength", "0.5");
-    cfg.aoStrength = ini_float(ini, "AOStrength", "0.7");
+    cfg.aoStrength = ini_float(ini, "AOStrength", "0.45");
     cfg.rayLength = ini_float(ini, "RayLength", "6.0");
     cfg.thickness = ini_float(ini, "Thickness", "0.6");
-    cfg.reflStrength = ini_float(ini, "ReflStrength", "0.5");
+    cfg.reflStrength = ini_float(ini, "ReflStrength", "0.15");
     cfg.nearPlane = ini_float(ini, "DepthNear", "0.25");
     cfg.fov = ini_float(ini, "FOV", "60");
     cfg.temporalMax = ini_float(ini, "TemporalMax", "16");
@@ -417,7 +417,7 @@ static int ps_kind_of(const void *code, SIZE_T len)
     int pom = 0, fade = 0, bump = 0, ggx = 0;
     for (SIZE_T i = 0; i < n; i++) {
         uint32_t v = w[i];
-        if (v == 0xbccccccdu) pom = 1; else if (v == 0xbd088889u) fade = 1; else if (v == 0x3ac49ba6u) bump = 1; else if (v == 0xc1147ae1u) ggx = 1;
+        if (v == 0xbccccccdu || v == 0xbd4ccccdu) pom = 1; else if (v == 0xbd088889u || v == 0xbca3d70au) fade = 1;   /* v10 2.5 cm / 30 m, v13 5 cm / 50 m */ else if (v == 0x3ac49ba6u) bump = 1; else if (v == 0xc1147ae1u) ggx = 1;
     }
     return (pom && fade ? PSK_POM : 0) | (bump && fade ? PSK_BUMP : 0) | (ggx ? PSK_GGX : 0);
 }
@@ -1383,6 +1383,22 @@ static void fx_render_inner(IDXGISwapChain *sc)
                   cam.sunValid ? "captured" : "not found", cam.sun[0], cam.sun[1], cam.sun[2], cam.sunCol[0], cam.sunCol[1], cam.sunCol[2]);
         else logf_("engine link: camera NOT captured (%s) - using FOV/DepthNear from the ini", cfg.camLink ? "no matching buffer seen" : "CameraLink=0");
         logf_("hook methods: %d redirected in the function itself, %d through the table only", g_nHot, g_nTable);
+        if (!cam.sunValid && cam.valid) {                         /* v4.20: show what the sun search sees */
+            int shown = 0; LOCK();
+            for (unsigned i = 0; g_cbs && i < CB_SLOTS && shown < 6; i++) {
+                CBShadow *g = &g_cbs[i]; if (!g->buf || g->size < 96) continue;
+                for (int s = 0; s + 2 < (int)(g->size / 16) && s < 8 && shown < 6; s++) {
+                    const float *v = g->data + s * 4; float l = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+                    if (fabsf(l - 1.0f) < 0.02f && fabsf(v[1]) > 0.05f) {
+                        const float *p = g->data + (s + 1) * 4, *q = s > 0 ? g->data + (s - 1) * 4 : v;
+                        logf_("  sun search: cb %u bytes, slot %d unit (%.3f %.3f %.3f), slot-1 (%.2f %.2f %.2f), slot+1 (%.1f %.1f %.1f) | camera %.1f %.1f %.1f",
+                              g->size, s, v[0], v[1], v[2], q[0], q[1], q[2], p[0], p[1], p[2], cam.campos[0], cam.campos[1], cam.campos[2]);
+                        shown++; break;
+                    }
+                }
+            }
+            UNLOCK();
+        }
         check_hooks();
         for (int i = 0; i < g_nroutes; i++) {
             char mb[160];
@@ -1542,7 +1558,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.19 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.20 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
