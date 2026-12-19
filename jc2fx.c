@@ -1085,6 +1085,55 @@ static void fb_check(void)
 }
 
 static void fx_render_inner(IDXGISwapChain *sc);
+/* v4.12 frame capture (F11): the game's colour image before JC2FX, the scene depth JC2FX uses, the final image and the
+   constants, written next to the game as JC2FX_capture_NNN_*.raw + .txt, so effects can be tested offline on a real frame */
+static float g_lastCB[80];
+static BOOL read_tex(ID3D10Texture2D *src, const char *path, UINT bpp)
+{
+    D3D10_TEXTURE2D_DESC d; ID3D10Texture2D_GetDesc(src, &d);
+    d.Usage = D3D10_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D10_CPU_ACCESS_READ; d.MiscFlags = 0; d.MipLevels = 1;
+    ID3D10Texture2D *st = NULL;
+    if (FAILED(ID3D10Device_CreateTexture2D(fx.dev, &d, NULL, &st))) return FALSE;
+    ID3D10Device_CopySubresourceRegion(fx.dev, (ID3D10Resource *)st, 0, 0, 0, 0, (ID3D10Resource *)src, 0, NULL);
+    D3D10_MAPPED_TEXTURE2D m; BOOL ok = FALSE;
+    if (SUCCEEDED(ID3D10Texture2D_Map(st, 0, D3D10_MAP_READ, 0, &m))) {
+        FILE *f = fopen(path, "wb");
+        if (f) { for (UINT y = 0; y < d.Height; y++) fwrite((char *)m.pData + (size_t)y * m.RowPitch, bpp, d.Width, f); fclose(f); ok = TRUE; }
+        ID3D10Texture2D_Unmap(st, 0);
+    }
+    ID3D10Texture2D_Release(st);
+    return ok;
+}
+static void capture_frame(IDXGISwapChain *sc, int stage)
+{
+    static int idx; static BOOL armed, keyWas;
+    if (stage == 0) {
+        BOOL down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+        if (down && !keyWas) armed = TRUE;                   /* one capture per key press */
+        keyWas = down;
+    }
+    if (!armed) return;
+    char base[MAX_PATH], p[MAX_PATH + 32];
+    snprintf(base, sizeof base, "%s\\JC2FX_capture_%03d", g_dir, idx);
+    if (stage == 0) {
+        snprintf(p, sizeof p, "%s_scene_rgba8.raw", base); BOOL a = read_tex(fx.scene, p, 4);
+        snprintf(p, sizeof p, "%s_depth_r32f.raw", base); BOOL b = g_snapValid && read_tex(fx.rt[RT_DEPTH].tex, p, 4);
+        snprintf(p, sizeof p, "%s.txt", base); FILE *f = fopen(p, "w");
+        if (f) {
+            fprintf(f, "width %u\nheight %u\nscene rgba8 (game colour before JC2FX)\ndepth_valid %d (r32f, reversed-Z as JC2 stores it)\nframe %llu\nconstants",
+                    fx.w, fx.h, b, fx.frames);
+            for (int k = 0; k < 80; k++) fprintf(f, "%s%.9g", k % 4 ? " " : "\n", g_lastCB[k]);
+            fprintf(f, "\n"); fclose(f);
+        }
+        logf_("frame capture %03d: scene %s, depth %s", idx, a ? "saved" : "FAILED", b ? "saved" : "not available (no scene depth this frame)");
+    } else {
+        ID3D10Texture2D *bb = NULL;
+        if (SUCCEEDED(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) {
+            snprintf(p, sizeof p, "%s_final_rgba8.raw", base); read_tex(bb, p, 4); ID3D10Texture2D_Release(bb);
+        }
+        armed = FALSE; idx++;
+    }
+}
 static void fx_render(IDXGISwapChain *sc)
 {
     /* the game draws from another thread while this runs in Present: hold the device's own multithread lock so the
@@ -1189,8 +1238,9 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
                         (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, 0.0f,
                         fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN };
-        memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb);
+        memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
+    capture_frame(sc, 0);
     set_common_state();
     if (cfg.mode == 1) {
         run_pass(PS_TINT, 1, &fx.bbRTV, fx.w, fx.h, 1, &fx.sceneSRV);
@@ -1242,6 +1292,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     }
     ID3D10ShaderResourceView *nul[8] = {0}; ID3D10Device_PSSetShaderResources(fx.dev, 0, 8, nul);
     ID3D10StateBlock_Apply(fx.sb);
+    capture_frame(sc, 1);
     g_inFx = FALSE;
     if (DIAG_FRAME(fx.frames)) {
         if (cam.valid)
@@ -1408,7 +1459,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.11 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.12 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
