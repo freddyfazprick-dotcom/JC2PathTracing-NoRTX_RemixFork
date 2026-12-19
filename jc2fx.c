@@ -41,7 +41,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps; int gtao;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps; int gtao, captureKeep;
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
 
@@ -102,6 +102,7 @@ static void load_config(void)
     cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
     cfg.targetFps = ini_float(ini, "TargetFPS", "60");
     cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
+    cfg.captureKeep = GetPrivateProfileIntA("JC2FX", "CaptureKeep", 3, ini); if (cfg.captureKeep < 1) cfg.captureKeep = 1;
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
@@ -1420,9 +1421,45 @@ static BOOL raw_to_png(const char *rawPath, const char *pngPath, UINT w, UINT h)
     BOOL good = !ferror(f); fclose(f); free(z);
     return good;
 }
+/* v4.34 capture housekeeping: PNGs go to JC2FX_Captures\ with a date-time name and are never deleted; the raw/.txt
+   analysis files next to the game are pruned after every capture, keeping the newest CaptureKeep sets (default 3).
+   Numbering continues from the highest set on disk, so a new session never overwrites an older one. */
+static void cap_paths_init(int *idx)
+{
+    static BOOL done; if (done) return; done = TRUE;
+    char dir[MAX_PATH + 32]; snprintf(dir, sizeof dir, "%s\\JC2FX_Captures", g_dir); CreateDirectoryA(dir, NULL);
+    char pat[MAX_PATH + 32]; WIN32_FIND_DATAA fd; HANDLE h;
+    snprintf(pat, sizeof pat, "%s\\JC2FX_capture_*.png", g_dir);           /* PNGs from v4.33 sat next to the game */
+    if ((h = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+        do { char a[MAX_PATH + 300], b[MAX_PATH + 300]; snprintf(a, sizeof a, "%s\\%s", g_dir, fd.cFileName); snprintf(b, sizeof b, "%s\\%s", dir, fd.cFileName); MoveFileA(a, b); }
+        while (FindNextFileA(h, &fd)); FindClose(h);
+    }
+    int hi = -1;
+    snprintf(pat, sizeof pat, "%s\\JC2FX_capture_*.txt", g_dir);
+    if ((h = FindFirstFileA(pat, &fd)) != INVALID_HANDLE_VALUE) {
+        do { int n; if (sscanf(fd.cFileName, "JC2FX_capture_%d.txt", &n) == 1 && n > hi) hi = n; } while (FindNextFileA(h, &fd)); FindClose(h);
+    }
+    *idx = hi + 1;
+}
+static void cap_prune(int newest)
+{
+    char pat[MAX_PATH + 32]; WIN32_FIND_DATAA fd; HANDLE h; int removed = 0;
+    snprintf(pat, sizeof pat, "%s\\JC2FX_capture_*", g_dir);
+    if ((h = FindFirstFileA(pat, &fd)) == INVALID_HANDLE_VALUE) return;
+    do {
+        int n; const char *e = strrchr(fd.cFileName, '.');
+        if (!e || (_stricmp(e, ".raw") && _stricmp(e, ".txt"))) continue;    /* only the analysis files; PNGs never */
+        if (sscanf(fd.cFileName, "JC2FX_capture_%d", &n) == 1 && n <= newest - cfg.captureKeep) {
+            char f[MAX_PATH + 300]; snprintf(f, sizeof f, "%s\\%s", g_dir, fd.cFileName);
+            if (DeleteFileA(f)) removed++;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    if (removed) logf_("captures: removed %d older raw/txt file(s), kept the newest %d sets (PNGs are kept in JC2FX_Captures)", removed, cfg.captureKeep);
+}
 static void capture_frame(IDXGISwapChain *sc, int stage)
 {
-    static int idx; static BOOL armed, keyWas;
+    static int idx; static BOOL armed, keyWas; static char stamp[32];
     if (stage == 0) {
         {   /* v4.33 F10 cycles the debug views in game: off -> AO -> bent normals -> reflection occlusion -> GI -> reflections -> off */
             static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 3, 5 };
@@ -1440,11 +1477,16 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
         keyWas = down;
     }
     if (!armed) return;
+    if (stage == 0) {
+        cap_paths_init(&idx);
+        SYSTEMTIME t; GetLocalTime(&t);
+        snprintf(stamp, sizeof stamp, "%04u%02u%02u_%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    }
     char base[MAX_PATH], p[MAX_PATH + 32];
     snprintf(base, sizeof base, "%s\\JC2FX_capture_%03d", g_dir, idx);
     if (stage == 0) {
         snprintf(p, sizeof p, "%s_scene_rgba8.raw", base); BOOL a = read_tex(fx.scene, p, 4);
-        if (a) { char q[MAX_PATH + 32]; snprintf(q, sizeof q, "%s_scene.png", base); raw_to_png(p, q, fx.w, fx.h); }
+        if (a) { char q[MAX_PATH + 96]; snprintf(q, sizeof q, "%s\\JC2FX_Captures\\JC2FX_%s_%03d_scene.png", g_dir, stamp, idx); raw_to_png(p, q, fx.w, fx.h); }
         snprintf(p, sizeof p, "%s_depth_r32f.raw", base); BOOL b = g_snapValid && read_tex(fx.rt[RT_DEPTH].tex, p, 4);
         snprintf(p, sizeof p, "%s.txt", base); FILE *f = fopen(p, "w");
         if (f) {
@@ -1458,9 +1500,10 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
         ID3D10Texture2D *bb = NULL;
         if (SUCCEEDED(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) {
             snprintf(p, sizeof p, "%s_final_rgba8.raw", base);
-            if (read_tex(bb, p, 4)) { char q[MAX_PATH + 32]; snprintf(q, sizeof q, "%s_final.png", base); raw_to_png(p, q, fx.w, fx.h); }
+            if (read_tex(bb, p, 4)) { char q[MAX_PATH + 96]; snprintf(q, sizeof q, "%s\\JC2FX_Captures\\JC2FX_%s_%03d_final.png", g_dir, stamp, idx); raw_to_png(p, q, fx.w, fx.h); }
             ID3D10Texture2D_Release(bb);
         }
+        cap_prune(idx);
         armed = FALSE; idx++;
     }
 }
@@ -2023,7 +2066,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.33 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.34 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
