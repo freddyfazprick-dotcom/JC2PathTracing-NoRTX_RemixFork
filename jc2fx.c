@@ -87,6 +87,8 @@ static void load_config(void)
     cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
     cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 0, ini);
     cfg.hueTM = GetPrivateProfileIntA("JC2FX", "StableColour", 1, ini);
+    cfg.hueTM = GetPrivateProfileIntA("JC2FX", "ToneMapper", cfg.hueTM ? 1 : 0, ini);   /* 0 Fox filmic, 1 stable colour, 2 ACES, 3 AgX */
+    if (cfg.hueTM < 0 || cfg.hueTM > 3) cfg.hueTM = 1;
     cfg.lockMouse = GetPrivateProfileIntA("JC2FX", "LockMouse", 1, ini);
     cfg.deband = GetPrivateProfileIntA("JC2FX", "Deband", 1, ini);
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
@@ -482,6 +484,7 @@ static void shader_probe(ID3D10Device *dev)
 }
 
 static void try_capture(void);
+static void try_sun_shadow(void);
 static void count_draw(void)
 {
     if (!g_inFx) thr_count();
@@ -489,7 +492,11 @@ static void count_draw(void)
         DepthTex *e = NULL;
         for (int i = 0; i < g_ndepth; i++) if (g_depths[i].id == g_curId) { e = &g_depths[i]; break; }
         g_dbg.draws++;
-        if (e) { e->draws++; g_dbg.drawsMatched++; if (cfg.camLink && e->tex == g_lockTex) try_capture(); }
+        if (e) {
+            e->draws++; g_dbg.drawsMatched++;
+            if (cfg.camLink && e->tex == g_lockTex) try_capture();
+            else if (cfg.camLink && e->w >= 1024 && e->h >= e->w && (e->w != g_bbW || e->h != g_bbH)) try_sun_shadow();
+        }
     }
 }
 static void h_DrawIndexed_impl(ID3D10Device *dev, UINT c, UINT s, INT b, PFN_DrawIndexed orig_) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); orig_(dev, c, s, b); }
@@ -601,7 +608,7 @@ static void STDMETHODCALLTYPE h_PSSetCB_B(ID3D10Device *dev, UINT start, UINT n,
 
 /* camera state shared with the shaders */
 static struct {
-    BOOL valid, prevValid, sunValid; int tries;
+    BOOL valid, prevValid, sunValid, sunFromCB; int tries;
     float axis[3][3], campos[3], tanHalf, aspect, nearZ, vp[16], prevVP[16], sun[3], sunCol[3];
     unsigned long long frame;
 } cam;
@@ -686,6 +693,44 @@ static void try_capture(void)
         const float *sc = g->data + 12, *sd = g->data + 16;
         float l = sqrtf(sd[0]*sd[0] + sd[1]*sd[1] + sd[2]*sd[2]);
         for (int i = 0; i < 3; i++) { cam.sun[i] = -sd[i] / l; cam.sunCol[i] = sc[i]; }   /* direction toward the sun */
+        cam.sunValid = TRUE; cam.sunFromCB = TRUE;
+    }
+}
+
+/* v4.21 sun from the shadow map: the shadow pass draws into JC2's cascaded shadow map (2048x6144 depth) with the same
+   per-object constants as the scene (WVP, World). inverse(World) * WVP is then the sun's own view-projection, an
+   orthographic matrix whose depth column is the sun's direction. This needs no knowledge of JC2's lighting buffers. */
+static struct { unsigned long long frame; int found; float dir[3]; } g_sunShadow;
+static void sun_colour_from_elevation(float sy, float *c)
+{
+    /* clear-sky direct sunlight: Rayleigh + aerosol optical depths at 680/550/440 nm through the Kasten-Young air mass */
+    float h = asinf(sy < -1 ? -1 : sy > 1 ? 1 : sy) * 57.2958f;
+    if (h < -2.0f) { c[0] = 0.10f; c[1] = 0.12f; c[2] = 0.18f; return; }               /* moonlight */
+    float m = 1.0f / (sinf((h > 0 ? h : 0) / 57.2958f) + 0.50572f * powf(h + 6.07995f, -1.6364f));
+    static const float tauR[3] = {0.040f, 0.097f, 0.236f}, tauA[3] = {0.085f, 0.110f, 0.145f};
+    for (int i = 0; i < 3; i++) c[i] = 3.0f * expf(-(tauR[i] + tauA[i]) * m);
+}
+static void try_sun_shadow(void)
+{
+    if (g_sunShadow.frame == g_frameNo) return;
+    CBShadow *e = cb_find(g_vsCB1, FALSE);
+    if (!e || e->size < 128) return;
+    const float *wvp = e->data, *w = e->data + 16;
+    if (fabsf(w[3]) > 1e-4f || fabsf(w[7]) > 1e-4f || fabsf(w[11]) > 1e-4f || fabsf(w[15] - 1.0f) > 1e-4f) return;
+    float winv[16], vp[16];
+    if (!inv4(w, winv)) return;
+    mul4(winv, wvp, vp);
+    if (fabsf(vp[3]) + fabsf(vp[7]) + fabsf(vp[11]) > 1e-4f || fabsf(vp[15] - 1.0f) > 1e-3f) return;   /* orthographic */
+    float z[3] = {vp[2], vp[6], vp[10]}, l = sqrtf(z[0]*z[0] + z[1]*z[1] + z[2]*z[2]);
+    if (l < 1e-9f) return;
+    float d[3] = {-z[0] / l, -z[1] / l, -z[2] / l};
+    if (d[1] < 0) { d[0] = -d[0]; d[1] = -d[1]; d[2] = -d[2]; }     /* the light that casts shadows is above the ground */
+    g_sunShadow.frame = g_frameNo; g_sunShadow.found++;
+    memcpy(g_sunShadow.dir, d, sizeof d);
+    if (!cam.sunValid || g_sunShadow.found > 1) {
+        for (int i = 0; i < 3; i++) cam.sun[i] = d[i];
+        if (!cam.sunFromCB) sun_colour_from_elevation(d[1], cam.sunCol);
+        if (!cam.sunValid) logf_("engine link: sun found from the shadow map (direction %.3f %.3f %.3f, elevation %.1f deg)", d[0], d[1], d[2], asinf(d[1]) * 57.2958f);
         cam.sunValid = TRUE;
     }
 }
@@ -1558,7 +1603,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.20 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.21 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

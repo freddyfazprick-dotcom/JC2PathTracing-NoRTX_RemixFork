@@ -52,6 +52,38 @@ float3 TMHue(float3 x)
     float w = m > 1.0 ? saturate((m - 1.0) / max(m - Lt, 1e-5)) : 0.0;
     return saturate(lerp(c, Lt.xxx, w));
 }
+// ACES-style rendering (ToneMapper=2): the tone scale is applied per channel in the ACEScg (AP1) working space, as the
+// Academy pipeline does, giving its familiar film look (deep contrast, highlights desaturating to white). The curve is
+// a rational fit of the RRT+ODT tone scale for a 100-nit display; the matrices are the standard sRGB <-> AP1 ones (D65).
+static const float3x3 SRGB2AP1 = { 0.6131, 0.3395, 0.0474,  0.0702, 0.9164, 0.0134,  0.0206, 0.1096, 0.8698 };
+static const float3x3 AP12SRGB = { 1.7050, -0.6217, -0.0833, -0.1303, 1.1407, -0.0105, -0.0240, -0.1290, 1.1530 };
+float3 TMACES(float3 x)
+{
+    float3 a = mul(SRGB2AP1, max(x, 0.0)) * 1.25;            // 1.25: mid grey 0.18 lands where the Fox curve puts it
+    float3 t = (a * (a + 0.0245786) - 0.000090537) / (a * (0.983729 * a + 0.4329510) + 0.238081);
+    return saturate(mul(AP12SRGB, t));
+}
+// AgX-style rendering (ToneMapper=3): the colour is pulled into a slightly smaller gamut, encoded as log2 exposure over
+// 16.5 stops, run through one sigmoid, then expanded again. Very bright saturated light (sunsets, fire, neon) bends to
+// white smoothly and hues never skew - the modern alternative to ACES used in Blender 4.
+static const float3x3 AGX_IN  = { 0.8566, 0.0951, 0.0482,  0.1373, 0.7612, 0.1014,  0.1119, 0.0768, 0.8113 };
+static const float3x3 AGX_OUT = { 1.1975, -0.1442, -0.0531, -0.1965, 1.3542, -0.1576, -0.1466, -0.1083, 1.2548 };
+float3 TMAgX(float3 x)
+{
+    float3 a = mul(AGX_IN, max(x, 1e-10));
+    float3 e = saturate((log2(a / 0.18) + 10.0) / 16.5);     // -10 .. +6.5 stops around mid grey
+    float3 y = e * e * (3.0 - 2.0 * e);                      // S-curve in log space (contrast)
+    y = lerp(e, y, 1.35);
+    float3 c = pow(saturate(y), 2.2);                         // the sigmoid is built for display gamma; back to linear
+    return saturate(mul(AGX_OUT, c));
+}
+float3 ToneMap(float3 hdr)
+{
+    if (g_link.w > 2.5) return TMAgX(hdr);
+    if (g_link.w > 1.5) return TMACES(hdr);
+    if (g_link.w > 0.5) return TMHue(hdr);
+    return TM(hdr);
+}
 float3 InvTM(float3 c)
 {
     c = clamp(c, 0.0, 0.999);
@@ -633,7 +665,7 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float cosT = rsqrt(1.0 + dot(n, n));
     hdr *= lerp(1.0, cosT * cosT * cosT * cosT, g_fx.w);
 
-    float3 outc = ToGamma(g_link.w > 0.5 ? TMHue(hdr) : TM(hdr));
+    float3 outc = ToGamma(ToneMap(hdr));
     // 6. colour grading: a film/camera look table (3D LUT from JC2FX_LUT.cube) on the display image
     if (g_fox.x > 0.0 && g_fox.w >= 2.0)
     {
