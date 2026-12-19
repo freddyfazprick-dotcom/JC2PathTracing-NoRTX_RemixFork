@@ -36,6 +36,7 @@ static struct {
     float sharpen, vignette, giStrength, aoStrength, rayLength, thickness, reflStrength, nearPlane, fov, temporalMax;
     float visibility, aerial, glare, adapt, night, chroma, shafts, contact;
     int aa, deband, camLink, taa;
+    int depthFallback;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -73,11 +74,12 @@ static void load_config(void)
     cfg.visibility = ini_float(ini, "VisibilityKm", "60");
     cfg.aerial = ini_float(ini, "AerialPerspective", "1.0");
     cfg.glare = ini_float(ini, "EyeGlare", "1.0");
-    cfg.adapt = ini_float(ini, "EyeAdaptation", "0.35");
+    cfg.adapt = ini_float(ini, "EyeAdaptation", "0.0");      /* the engine adapts already (v11): no double adaptation */
     cfg.night = ini_float(ini, "NightVision", "1.0");
     cfg.chroma = ini_float(ini, "ColourAdaptation", "0.5");
     cfg.aa = GetPrivateProfileIntA("JC2FX", "AntiAliasing", 1, ini);
-    cfg.shafts = ini_float(ini, "SunShafts", "1.0");
+    cfg.shafts = ini_float(ini, "SunShafts", "0.5");
+    cfg.depthFallback = GetPrivateProfileIntA("JC2FX", "DepthAtPresent", 1, ini);
     cfg.deband = GetPrivateProfileIntA("JC2FX", "Deband", 1, ini);
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
@@ -635,6 +637,11 @@ static void try_capture(void)
 }
 
 static void depth_snapshot(DepthTex *src);
+/* v4.8 fallback: when draw tracking never identifies the scene pass, read the screen-sized depth buffer at Present.
+   A small region of the copy is read back (2 frames later, never stalling) to check it holds a real scene: some
+   geometry closer than the sky, not one constant value. Effects run only while that check passes. */
+static ID3D10Texture2D *g_fbStage[2]; static int g_fbPending = -1; static unsigned long long g_fbAt;
+static BOOL g_fbValid, g_fbUsed, g_fbLogged;
 static void STDMETHODCALLTYPE h_ClearDSV(ID3D10Device *dev, ID3D10DepthStencilView *v, UINT flags, FLOAT depth, UINT8 stencil)
 {
     if (!g_inFx && (flags & D3D10_CLEAR_DEPTH)) {
@@ -650,6 +657,31 @@ static void STDMETHODCALLTYPE h_ClearDSV(ID3D10Device *dev, ID3D10DepthStencilVi
 }
 
 static ID3D10Device *g_dev; static void **g_devVt;
+/* v4.8: are the hooks still in place? another program (overlay, recorder) can overwrite a patched function or the
+   game's table entry; the game's state calls (render targets, shaders) then bypass JC2FX */
+static void check_hooks(void)
+{
+    static const struct { int idx; const char *name; } m[] = {
+        { VTIDX(ID3D10DeviceVtbl, OMSetRenderTargets), "OMSetRenderTargets" }, { VTIDX(ID3D10DeviceVtbl, PSSetShader), "PSSetShader" },
+        { VTIDX(ID3D10DeviceVtbl, ClearDepthStencilView), "ClearDepthStencilView" }, { VTIDX(ID3D10DeviceVtbl, DrawIndexed), "DrawIndexed" } };
+    int broken = 0;
+    for (int i = 0; i < g_nhookedFn; i++) {
+        unsigned char *f = (unsigned char *)g_hookedFn[i];
+        if (f[-5] == 0xE9 && f[0] == 0xEB && f[1] == 0xF9) continue;
+        if (is_stub(f)) continue;
+        char mb[160]; broken++;
+        logf_("  hook check: patched function %s now starts %02x %02x %02x %02x %02x | %02x %02x (overwritten by another program?)",
+              module_of(f, mb, sizeof mb), f[-5], f[-4], f[-3], f[-2], f[-1], f[0], f[1]);
+    }
+    if (g_devVt)
+        for (int k = 0; k < 4; k++) {
+            void *fn = g_devVt[m[k].idx]; BOOL ours = is_stub(fn);
+            for (int i = 0; i < g_nhookedFn && !ours; i++) if (g_hookedFn[i] == fn) ours = TRUE;
+            char mb[160];
+            if (!ours) { broken++; logf_("  hook check: the game's %s entry now points to %s (not hooked)", m[k].name, module_of(fn, mb, sizeof mb)); }
+        }
+    logf_("hook check: %s", broken ? "PROBLEMS above" : "all hooks intact");
+}
 static void hook_draw_methods(void **vt, const char *why)
 {
     const char *r[S_N];
@@ -792,6 +824,8 @@ static BOOL rt_create(RT *r, UINT w, UINT h, DXGI_FORMAT f, UINT mips)
 
 static void fx_release(void)
 {
+    for (int i = 0; i < 2; i++) if (g_fbStage[i]) { ID3D10Texture2D_Release(g_fbStage[i]); g_fbStage[i] = NULL; }
+    g_fbPending = -1; g_fbValid = FALSE;
 #define REL(x) if (fx.x) { IUnknown_Release((IUnknown *)fx.x); fx.x = NULL; }
     for (int i = 0; i < RT_COUNT; i++) rt_release(&fx.rt[i]);
     for (int i = 0; i < PS_COUNT; i++) REL(ps[i])
@@ -929,6 +963,46 @@ static void depth_snapshot(DepthTex *m)
     g_snapValid = TRUE;
 }
 
+static void fb_check(void)
+{
+    enum { BW = 256, BH = 144 };
+    if (!g_fbStage[0]) {
+        D3D10_TEXTURE2D_DESC d; memset(&d, 0, sizeof d);
+        d.Width = BW; d.Height = BH; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R32_FLOAT; d.SampleDesc.Count = 1;
+        d.Usage = D3D10_USAGE_STAGING; d.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+        for (int i = 0; i < 2; i++) if (FAILED(ID3D10Device_CreateTexture2D(fx.dev, &d, NULL, &g_fbStage[i]))) { logf_("depth check: no staging texture"); return; }
+    }
+    if (g_fbPending >= 0 && fx.frames >= g_fbAt + 2) {
+        D3D10_MAPPED_TEXTURE2D m;
+        HRESULT hr = ID3D10Texture2D_Map(g_fbStage[g_fbPending], 0, D3D10_MAP_READ, D3D10_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (SUCCEEDED(hr)) {
+            unsigned n = 0, geo = 0, nearc = 0; float mn = 1e30f, mx = -1e30f;
+            for (int y = 0; y < BH; y += 2) {
+                const float *row = (const float *)((const char *)m.pData + (size_t)y * m.RowPitch);
+                for (int x = 0; x < BW; x += 2) {
+                    float d = row[x]; n++;
+                    if (!(d == d)) continue;
+                    if (d > cfg.nearPlane / 25000.0f) geo++;
+                    if (d >= 0.999f) nearc++;
+                    if (d < mn) mn = d; if (d > mx) mx = d;
+                }
+            }
+            ID3D10Texture2D_Unmap(g_fbStage[g_fbPending], 0);
+            BOOL ok = n && geo * 50 > n && nearc * 10 < n * 9 && mx - mn > 1e-6f;
+            if (ok != g_fbValid || !g_fbLogged)
+                logf_("depth at Present: %s (geometry %.0f%%, at the near plane %.0f%%, range %.6f..%.6f)", ok ? "VALID - effects running from it" : "not a scene (effects paused)",
+                      100.0 * geo / (n ? n : 1), 100.0 * nearc / (n ? n : 1), mn, mx);
+            g_fbValid = ok; g_fbLogged = TRUE; g_fbPending = -1;
+        } else if (hr != DXGI_ERROR_WAS_STILL_DRAWING) g_fbPending = -1;
+    }
+    if (g_fbPending < 0 && fx.frames % 30 == 0) {
+        int i = (int)((fx.frames / 30) & 1);
+        D3D10_BOX b = { fx.w / 2 - BW / 2, fx.h / 2 - BH / 2, 0, fx.w / 2 + BW / 2, fx.h / 2 + BH / 2, 1 };
+        ID3D10Device_CopySubresourceRegion(fx.dev, (ID3D10Resource *)g_fbStage[i], 0, 0, 0, 0, (ID3D10Resource *)fx.rt[RT_DEPTH].tex, 0, &b);
+        g_fbPending = i; g_fbAt = fx.frames;
+    }
+}
+
 static void fx_render_inner(IDXGISwapChain *sc);
 static void fx_render(IDXGISwapChain *sc)
 {
@@ -976,6 +1050,16 @@ static void fx_render_inner(IDXGISwapChain *sc)
         DepthTex *lk = g_lockTex ? find_depth((ID3D10Resource *)g_lockTex) : NULL;
         if (!lk) g_lockTex = NULL;
         else if (lk->draws > 32 && lk->draws >= g_bestDraws && fx.effects && cfg.mode == 2) depth_snapshot(lk);
+        g_fbUsed = FALSE;
+        if (!g_lockTex && cfg.depthFallback && fx.effects && cfg.mode == 2 && fx.frames > 300) {
+            DepthTex *md = main_depth();
+            if (md) {
+                if (!g_fbUsed && !g_fbLogged) logf_("scene depth: draw tracking found no scene pass - reading the screen-sized depth buffer at Present");
+                depth_snapshot(md); g_fbUsed = TRUE;
+                fb_check();
+                g_snapValid = g_fbValid;
+            }
+        }
         if (DIAG_FRAME(fx.frames))
             for (int i = 0; i < g_ndepth; i++)
                 logf_("  depth #%d %ux%u format %d: %u draws this frame (most before a clear: %u)", i + 1, g_depths[i].w, g_depths[i].h,
@@ -1082,6 +1166,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                   cam.sunValid ? "captured" : "not found", cam.sun[0], cam.sun[1], cam.sun[2], cam.sunCol[0], cam.sunCol[1], cam.sunCol[2]);
         else logf_("engine link: camera NOT captured (%s) - using FOV/DepthNear from the ini", cfg.camLink ? "no matching buffer seen" : "CameraLink=0");
         logf_("hook methods: %d redirected in the function itself, %d through the table only", g_nHot, g_nTable);
+        check_hooks();
         for (int i = 0; i < g_nroutes; i++) {
             char mb[160];
             logf_("  route: %s via %s: %llu calls", g_routes[i].slot == S_OMSET ? "OMSetRenderTargets" : "DrawIndexed",
@@ -1239,7 +1324,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.7 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.8 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

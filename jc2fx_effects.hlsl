@@ -415,7 +415,7 @@ float4 SunTrack(float dt, float4 prev)
 float4 PS_Shafts(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float4 sun = t1.SampleLevel(sPoint, float2(5.0 / 6.0, 0.5), 0);
-    if (sun.b <= 0.001 || g_fx3.y <= 0.0) return 0;
+    if (sun.b <= 0.001 || g_fx3.y <= 0.0 || g_phys2.w < 0.5) return 0;   // no depth: cannot tell sky from bright walls
     float2 d = (sun.rg - uv) / 32.0; float2 p = uv; float decay = 1.0; float3 acc = 0;
     float jitter = Rand3(vpos.xy, 3u).x;
     p += d * jitter;
