@@ -28,6 +28,7 @@
 #include <math.h>
 #include "jc2fx_effects.h"
 #include "jc2fx_effects_safe.h"
+#include "jc2fx_effects_v431.h"
 
 /* ================================================================== logging & config */
 static FILE *g_log;
@@ -40,7 +41,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps; int gtao;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -99,6 +100,7 @@ static void load_config(void)
     cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 4, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
     cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
     cfg.targetFps = ini_float(ini, "TargetFPS", "60");
+    cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
@@ -994,6 +996,7 @@ typedef HRESULT (WINAPI *PFN_MaskEnableAll)(D3D10_STATE_BLOCK_MASK *);
 
 typedef struct { ID3D10Texture2D *tex; ID3D10RenderTargetView *rtv; ID3D10ShaderResourceView *srv; UINT w, h; } RT;
 enum { RT_DEPTH, RT_ND, RT_RAD, RT_GIRAW, RT_REFLRAW, RT_ACCGI, RT_ACCREFL, RT_META, RT_HISTGI, RT_HISTREFL, RT_PREVMETA, RT_DENA, RT_DENB,
+       RT_BENTRAW, RT_ACCBENT, RT_HISTBENT,   /* v4.32 GTAO bent normal: raw, accumulated, history */
        RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_COUNT };
 #define RT_EFFECTS_END RT_HDR
 enum { PS_PREPARE, PS_TRACEGI, PS_TRACEREFL, PS_TEMPORAL, PS_STORE, PS_DEN1, PS_DEN2, PS_DEN3, PS_COMPOSITE, PS_TINT,
@@ -1189,8 +1192,12 @@ static BOOL fx_init(IDXGISwapChain *sc)
        If the current effect source does not compile on this PC, the v4.20 shaders (known to compile) are used. */
     if (!fx_build_shaders(compile, k_fx_src, "current")) {
         fx_release_shaders();
-        logf_("the v4.22 effect shaders failed to compile (see above) - falling back to the v4.20 effect shaders");
-        if (!fx_build_shaders(compile, k_fx_src_safe, "v4.20 fallback")) { logf_("core shaders unavailable"); return FALSE; }
+        logf_("the v4.32 effect shaders failed to compile (see above) - falling back to the v4.31 effect shaders (no GTAO)");
+        if (!fx_build_shaders(compile, k_fx_src_431, "v4.31 fallback")) {
+            fx_release_shaders();
+            logf_("the v4.31 effect shaders failed too - falling back to the v4.20 effect shaders");
+            if (!fx_build_shaders(compile, k_fx_src_safe, "v4.20 fallback")) { logf_("core shaders unavailable"); return FALSE; }
+        }
     }
     fx.ps[PS_DEPTHCOPY] = compile_ps(compile, k_depthcopy_src, strlen(k_depthcopy_src), "PS");
 
@@ -1239,8 +1246,8 @@ static BOOL fx_init(IDXGISwapChain *sc)
 /* ================================================================== passes */
 static void run_pass(int ps, int n_rt, ID3D10RenderTargetView **rtv, UINT w, UINT h, int n_srv, ID3D10ShaderResourceView **srv)
 {
-    ID3D10ShaderResourceView *nul[8] = {0};
-    ID3D10Device_PSSetShaderResources(fx.dev, 0, 8, nul);                 /* never read and write the same texture */
+    ID3D10ShaderResourceView *nul[10] = {0};
+    ID3D10Device_PSSetShaderResources(fx.dev, 0, 10, nul);                /* never read and write the same texture */
     ID3D10Device_OMSetRenderTargets(fx.dev, n_rt, rtv, NULL);
     D3D10_VIEWPORT vp = {0, 0, w, h, 0.0f, 1.0f}; ID3D10Device_RSSetViewports(fx.dev, 1, &vp);
     ID3D10Device_PSSetShader(fx.dev, fx.ps[ps]);
@@ -1642,7 +1649,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
                         (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, (float)cfg.hueTM,
                         fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN,
-                        cfg.emissiveGI, cfg.specOcc, 0.0f, 0.0f };
+                        cfg.emissiveGI, cfg.specOcc, (float)cfg.gtao, 0.0f };
         memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
     capture_frame(sc, 0);
@@ -1657,22 +1664,24 @@ static void fx_render_inner(IDXGISwapChain *sc)
         ID3D10Device_OMSetRenderTargets(fx.dev, 0, NULL, NULL);
         ID3D10Device_GenerateMips(fx.dev, r[RT_RAD].srv);
         ID3D10ShaderResourceView *s2[2] = { r[RT_ND].srv, r[RT_RAD].srv };
-        if (cfg.gi) run_pass(PS_TRACEGI, 1, &r[RT_GIRAW].rtv, hw, hh, 2, s2);
+        ID3D10RenderTargetView *og[2] = { r[RT_GIRAW].rtv, r[RT_BENTRAW].rtv };
+        if (cfg.gi) run_pass(PS_TRACEGI, 2, og, hw, hh, 2, s2);
         if (cfg.refl) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, hw, hh, 2, s2);
-        ID3D10RenderTargetView *o3[3] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv };
-        ID3D10ShaderResourceView *s7[7] = { r[RT_GIRAW].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv };
-        run_pass(PS_TEMPORAL, 3, o3, hw, hh, 7, s7);
-        ID3D10RenderTargetView *h3[3] = { r[RT_HISTGI].rtv, r[RT_HISTREFL].rtv, r[RT_PREVMETA].rtv };
-        ID3D10ShaderResourceView *a3[3] = { r[RT_ACCGI].srv, r[RT_ACCREFL].srv, r[RT_META].srv };
-        run_pass(PS_STORE, 3, h3, hw, hh, 3, a3);
+        ID3D10RenderTargetView *o4[4] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv, r[RT_ACCBENT].rtv };
+        ID3D10ShaderResourceView *s10[10] = { r[RT_GIRAW].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
+                                              NULL, r[RT_BENTRAW].srv, r[RT_HISTBENT].srv };   /* t7 is the colour LUT slot */
+        run_pass(PS_TEMPORAL, 4, o4, hw, hh, 10, s10);
+        ID3D10RenderTargetView *h4[4] = { r[RT_HISTGI].rtv, r[RT_HISTREFL].rtv, r[RT_PREVMETA].rtv, r[RT_HISTBENT].rtv };
+        ID3D10ShaderResourceView *a4[4] = { r[RT_ACCGI].srv, r[RT_ACCREFL].srv, r[RT_META].srv, r[RT_ACCBENT].srv };
+        run_pass(PS_STORE, 4, h4, hw, hh, 4, a4);
         ID3D10ShaderResourceView *d1[3] = { r[RT_ACCGI].srv, r[RT_ND].srv, r[RT_META].srv };
         run_pass(PS_DEN1, 1, &r[RT_DENA].rtv, hw, hh, 3, d1);
         ID3D10ShaderResourceView *d2[3] = { r[RT_DENA].srv, r[RT_ND].srv, r[RT_META].srv };
         run_pass(PS_DEN2, 1, &r[RT_DENB].rtv, hw, hh, 3, d2);
         ID3D10ShaderResourceView *d3[3] = { r[RT_DENB].srv, r[RT_ND].srv, r[RT_META].srv };
         run_pass(PS_DEN3, 1, &r[RT_DENA].rtv, hw, hh, 3, d3);
-        ID3D10ShaderResourceView *c5[5] = { fx.sceneSRV, r[RT_DENA].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv };
-        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 5, c5);
+        ID3D10ShaderResourceView *c6[6] = { fx.sceneSRV, r[RT_DENA].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv, r[RT_ACCBENT].srv };
+        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 6, c6);
     } else {
         ID3D10ShaderResourceView *c1[1] = { fx.sceneSRV };          /* sharpening only before the camera/eye chain (no depth yet) */
         run_pass(PS_COMPOSITE, 1, &fx.rt[RT_HDR].rtv, fx.w, fx.h, 1, c1);
@@ -1695,7 +1704,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
             run_pass(PS_AA, 2, o2, fx.w, fx.h, 3, q3);
         } else run_pass(PS_FINAL, 1, &fx.bbRTV, fx.w, fx.h, 5, f5);
     }
-    ID3D10ShaderResourceView *nul[8] = {0}; ID3D10Device_PSSetShaderResources(fx.dev, 0, 8, nul);
+    ID3D10ShaderResourceView *nul[10] = {0}; ID3D10Device_PSSetShaderResources(fx.dev, 0, 10, nul);
     gq_end();
     ID3D10StateBlock_Apply(fx.sb);
     capture_frame(sc, 1);
@@ -1935,7 +1944,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.31 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.32 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

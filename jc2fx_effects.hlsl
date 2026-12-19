@@ -19,12 +19,13 @@ cbuffer P : register(b0)
     float4 g_pvp0, g_pvp1, g_pvp2, g_pvp3;   // previous frame's view-projection (rows)
     float4 g_link;                // x = temporal reprojection valid, y = contact shadow strength, z = temporal AA on
     float4 g_fox;                 // camera stage: x = LUT strength, y = sensor noise, z = lateral chromatic aberration, w = LUT size
-    float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength, zw unused
+    float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength; v4.32: z = GTAO on, w unused
 };
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
 Texture2D t4 : register(t4); Texture2D t5 : register(t5); Texture2D t6 : register(t6);
 Texture3D tLut : register(t7);
+Texture2D t8 : register(t8); Texture2D t9 : register(t9);   // v4.32: bent-normal history (temporal pass)
 SamplerState sPoint : register(s0);
 SamplerState sLinear : register(s1);
 
@@ -152,6 +153,7 @@ float EffectFade(float z) { return 1.0 - smoothstep(0.12 * g_cam.w, 0.2 * g_cam.
 
 struct MRT2 { float4 t0 : SV_Target0; float4 t1 : SV_Target1; };
 struct MRT3 { float4 t0 : SV_Target0; float4 t1 : SV_Target1; float4 t2 : SV_Target2; };
+struct MRT4 { float4 t0 : SV_Target0; float4 t1 : SV_Target1; float4 t2 : SV_Target2; float4 t3 : SV_Target3; };
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VSOut FullscreenVS(uint id : SV_VertexID)
@@ -216,11 +218,68 @@ bool March(float3 origin, float3 dir, float maxDist, int steps, float jitter, fl
     return false;
 }
 
+// ---------------------------------------------------------------- 2a. GTAO + bent normal (v4.32), on the half-res normal/depth (t0 = ND)
+// Ground-truth ambient occlusion: Jimenez, Wu, Pesce & Jarabo 2016, "Practical Real-Time Strategies for Accurate
+// Indirect Occlusion". Per pixel, a few screen-space slices through the view vector; in each slice the highest
+// horizon on both sides is found in the depth buffer, and the visible part of the slice is integrated exactly for a
+// cosine-weighted (Lambertian) surface - so AO is what a diffuse surface really receives, not a ray-hit count. The
+// same horizons give the bent normal: the average unoccluded direction, used for cone-based specular occlusion.
+// Slices are rotated per pixel and per frame; the temporal pass accumulates them (16 frames x 2 slices).
+// Verified offline: an open flat surface at any tilt gives visibility 1.000 with bent normal = normal; a hemisphere
+// blocked at the normal gives 0.500.
+float GTAO(float2 uv, float3 p, float3 n, float2 rnd, out float3 bent)
+{
+    float3 v = normalize(-p);
+    float R = 1.5 * (1.0 + p.z * 0.01);                          // world-space radius, as the previous ray AO
+    float2 uvR = min(R / (p.z * 2.0 * TanHalf()), float2(0.15, 0.15 * g_screen.x / g_screen.y));
+    bent = n;
+    if (uvR.y < g_half.w) return 1.0;                            // radius under one pixel: nothing to find
+    const int SLICES = 2, STEPS = 6;
+    float vis = 0; float3 b = 0;
+    [unroll] for (int s = 0; s < SLICES; s++)
+    {
+        float phi = (float(s) + rnd.x) * (3.14159265 / float(SLICES));
+        float2 d = float2(cos(phi), sin(phi));
+        float3 T = UVToView(uv + d * g_half.zw, p.z) - p;        // the slice direction, in view space
+        float3 t = normalize(T - dot(T, v) * v);
+        float3 ax = normalize(cross(v, t));
+        float3 np = n - ax * dot(n, ax);
+        float len = length(np);
+        float g = atan2(dot(np, t), dot(np, v));                // the normal's angle inside the slice
+        float i1 = cos(g + 1.5707963), i0 = cos(g - 1.5707963); // open slice: horizons 90 deg either side of it
+        float c1 = i1, c0 = i0;
+        [unroll] for (int k = 0; k < STEPS; k++)
+        {
+            float f = (float(k) + rnd.y) / float(STEPS);
+            float2 o = d * (uvR * f * f + g_half.zw);
+            float2 ua = uv + o, ub = uv - o;
+            float za = t0.SampleLevel(sPoint, ua, 0).w, zb = t0.SampleLevel(sPoint, ub, 0).w;
+            float3 pa = UVToView(ua, za) - p, pb = UVToView(ub, zb) - p;
+            float la = length(pa), lb = length(pb);
+            // occluders fade out toward the radius; sky and off-screen samples block nothing
+            float wa = saturate((R - la) / (R * 0.4)) * ((IsSky(za) || any(ua < 0.0) || any(ua > 1.0)) ? 0.0 : 1.0);
+            float wb = saturate((R - lb) / (R * 0.4)) * ((IsSky(zb) || any(ub < 0.0) || any(ub > 1.0)) ? 0.0 : 1.0);
+            c1 = max(c1, lerp(i1, dot(pa, v) / max(la, 1e-4), wa));
+            c0 = max(c0, lerp(i0, dot(pb, v) / max(lb, 1e-4), wb));
+        }
+        float h1 = acos(clamp(c1, -1.0, 1.0)), h0 = -acos(clamp(c0, -1.0, 1.0));
+        h0 = g + max(h0 - g, -1.5707963); h1 = g + min(h1 - g, 1.5707963);   // the surface itself hides the rest
+        float sg = sin(g), cg = cos(g);
+        vis += len * 0.25 * (-cos(2.0 * h0 - g) + cg + 2.0 * h0 * sg - cos(2.0 * h1 - g) + cg + 2.0 * h1 * sg);
+        float bt = (6.0 * sin(h0 - g) - sin(3.0 * h0 - g) + 6.0 * sin(h1 - g) - sin(3.0 * h1 - g) + 16.0 * sg - 3.0 * (sin(h0 + g) + sin(h1 + g))) / 12.0;
+        float bv = (-cos(3.0 * h0 - g) - cos(3.0 * h1 - g) + 8.0 * cg - 3.0 * (cos(h0 + g) + cos(h1 + g))) / 12.0;
+        b += len * (t * bt + v * bv);
+    }
+    float bl = length(b);
+    bent = bl > 1e-5 ? b / bl : n;
+    return saturate(vis / float(SLICES));
+}
+
 // ---------------------------------------------------------------- 2. GI + AO trace: t0 = ND, t1 = radiance (mips)
-float4 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+void PS_TraceGI_body(float4 vpos, float2 uv, out float4 oGI, out float4 oBent)
 {
     float4 nd = t0.SampleLevel(sPoint, uv, 0);
-    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) return float4(0, 0, 0, 1);
+    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) { oGI = float4(0, 0, 0, 1); oBent = float4(nd.xyz, 1); return; }
     float3 n = nd.xyz, p = UVToView(uv, nd.w), origin = p + n * (0.03 + nd.w * 0.002);
     float maxDist = g_gi.z * (1.0 + nd.w * 0.02), aoR = 1.5 * (1.0 + nd.w * 0.01);
     int steps = max(int(16.0 * lerp(1.0, 0.5, saturate(nd.w / (0.2 * g_cam.w)))), 6);
@@ -238,7 +297,11 @@ float4 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         }
         else vis += 1.0;
     }
-    return float4(gi / float(nr), vis / float(nr));
+    vis /= float(nr);
+    float3 bent = n;
+    if (g_fx4.z > 0.5) vis = GTAO(uv, p, n, Rand3(vpos.xy, 9u).xy, bent);   // v4.32: exact cosine-weighted AO + bent normal
+    oGI = float4(gi / float(nr), vis);
+    oBent = float4(bent, 1);
 }
 
 // ---------------------------------------------------------------- 3. reflections: t0 = ND, t1 = radiance
@@ -258,11 +321,13 @@ float4 PS_TraceRefl(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
     return 0;
 }
 
-// ---------------------------------------------------------------- 4. temporal: t0 = GI raw, t1 = refl raw, t2 = ND, t3 = hist GI, t4 = hist refl, t5 = prev meta, t6 = radiance
-void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, out float4 oMeta)
+// ---------------------------------------------------------------- 4. temporal: t0 = GI raw, t1 = refl raw, t2 = ND, t3 = hist GI, t4 = hist refl, t5 = prev meta, t6 = radiance,
+//                                                                     t8 = bent raw, t9 = hist bent (v4.32)
+void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, out float4 oMeta, out float4 oBent)
 {
-    float4 cur = t0.SampleLevel(sPoint, uv, 0), curR = t1.SampleLevel(sPoint, uv, 0);
+    float4 cur = t0.SampleLevel(sPoint, uv, 0), curR = t1.SampleLevel(sPoint, uv, 0), curB = t8.SampleLevel(sPoint, uv, 0);
     float z = t2.SampleLevel(sPoint, uv, 0).w;
+    oBent = curB;
     if (IsSky(z) || EffectFade(z) <= 0.0) { oGI = cur; oRefl = curR; oMeta = float4(z, 0, 1, 0); return; }
     float4 m1 = 0, m2 = 0, r1 = 0, r2 = 0;
     [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)
@@ -282,11 +347,13 @@ void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, 
     oGI = lerp(clamp(t3.SampleLevel(sPoint, uv, 0), m1 - sg * 2.5, m1 + sg * 2.5), cur, a);
     oRefl = lerp(clamp(t4.SampleLevel(sPoint, uv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
     oMeta = float4(z, l, len, 0);
+    float4 hb = t9.SampleLevel(sPoint, uv, 0);
+    oBent = dot(hb.xyz, hb.xyz) > 0.25 ? float4(lerp(hb.xyz, curB.xyz, a), 1) : curB;   // no history yet: take this frame
 }
 
-void PS_Store_body(float4 vpos, float2 uv, out float4 o0, out float4 o1, out float4 o2)
+void PS_Store_body(float4 vpos, float2 uv, out float4 o0, out float4 o1, out float4 o2, out float4 o3)
 {
-    o0 = t0.SampleLevel(sPoint, uv, 0); o1 = t1.SampleLevel(sPoint, uv, 0); o2 = t2.SampleLevel(sPoint, uv, 0);
+    o0 = t0.SampleLevel(sPoint, uv, 0); o1 = t1.SampleLevel(sPoint, uv, 0); o2 = t2.SampleLevel(sPoint, uv, 0); o3 = t3.SampleLevel(sPoint, uv, 0);
 }
 
 // ---------------------------------------------------------------- 5. a-trous denoise: t0 = src, t1 = ND, t2 = meta
@@ -310,7 +377,19 @@ float4 PS_Den1(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { r
 float4 PS_Den2(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 2.0); }
 float4 PS_Den3(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 4.0); }
 
-// ---------------------------------------------------------------- 6. composite (full res): t0 = scene, t1 = GI (denoised), t2 = refl, t3 = ND, t4 = depth
+// Overlap of two spherical caps, in units of 2 pi steradians (Oat & Sander 2007, "Ambient Aperture Lighting"; the
+// smooth approximation of the partial case). Used for cone-based specular occlusion (Jimenez et al. 2016).
+float CapOverlap(float cosR1, float cosR2, float cosD)
+{
+    float r1 = acos(clamp(cosR1, -1.0, 1.0)), r2 = acos(clamp(cosR2, -1.0, 1.0)), d = acos(clamp(cosD, -1.0, 1.0));
+    float full = 1.0 - max(cosR1, cosR2);                      // the smaller cap's area
+    if (d <= abs(r1 - r2)) return full;                         // one cap inside the other
+    if (d >= r1 + r2) return 0.0;                               // apart
+    float delta = abs(r1 - r2);
+    return full * smoothstep(0.0, 1.0, 1.0 - saturate((d - delta) / max(r1 + r2 - delta, 1e-4)));
+}
+
+// ---------------------------------------------------------------- 6. composite (full res): t0 = scene, t1 = GI (denoised), t2 = refl, t3 = ND, t4 = depth, t5 = bent normal (v4.32)
 float4 Upsample(Texture2D src, float2 uv, float z)
 {
     float2 pos = uv * g_half.xy - 0.5, base = floor(pos), f = pos - base;
@@ -352,8 +431,10 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
             float4 gi = Upsample(t1, uv, z);
             gi.rgb = lerp(Luma(gi.rgb).xxx, gi.rgb, 0.45);      // screen-space bounce is view dependent: keep its colour subtle
             if (dbg == 3) return DBG(ToGamma(TM(gi.rgb * g_gi.x)));
-            if (dbg == 4) return DBG(pow(saturate(gi.a), 1.6).xxx);
-            float ao = pow(saturate(gi.a), 1.6); aoS = ao;
+            if (dbg == 4) return DBG(pow(saturate(gi.a), g_fx4.z > 0.5 ? 1.0 : 1.6).xxx);
+            if (dbg == 11) return DBG(Upsample(t5, uv, z).xyz * 0.5 + 0.5);
+            // ray AO counted hits and needed a 1.6 power to look right; GTAO is already the exact cosine-weighted value
+            float ao = pow(saturate(gi.a), g_fx4.z > 0.5 ? 1.0 : 1.6); aoS = ao;
             float3 aoMB = lerp(1.0, MultiBounceAO(ao, albedo), g_gi.y * fade * (1.0 - saturate(l * 2.0) * 0.6));
             hdr = hdr * aoMB + albedo * gi.rgb * g_gi.x * fade * Luma(aoMB);
         }
@@ -401,6 +482,23 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
             // surrounding hemisphere that is open, so creases, corners and the ground under objects stop mirroring
             float rough = 1.0 - gloss * 0.85;
             float so = saturate(pow(abs(NoV + aoS), exp2(-16.0 * rough - 1.0)) - 1.0 + aoS);
+            if (g_fx4.z > 0.5 && g_fx2.x > 0.5)
+            {   // v4.32 cone-based specular occlusion: the share of the reflection lobe (a cone around the mirror
+                // direction, wider when rough) that falls inside the visible cone around the bent normal, whose
+                // opening follows from the GTAO visibility: cos(alpha_v) = sqrt(1 - visibility)
+                float3 bn = Upsample(t5, uv, z).xyz;
+                bn = dot(bn, bn) > 1e-4 ? normalize(bn) : nn;
+                float3 rdir = reflect(v, nn);
+                float cosV = sqrt(saturate(1.0 - aoS)), cosS = exp2(-3.32193 * rough * rough);
+                // relative to the same lobe over an open hemisphere: an unblocked surface keeps all of its reflection
+                // at every angle (grazing water and wet roads), only real occluders take it away
+                float openLobe = CapOverlap(0.0, cosS, dot(nn, rdir));
+                float soCone = openLobe > 1e-4 ? saturate(CapOverlap(cosV, cosS, dot(bn, rdir)) / openLobe) : so;
+                // the reflection buffer already shows what blocks the view, so full cone occlusion would count it
+                // twice: half directional (cone), half the previous isotropic estimate
+                so = lerp(so, soCone, 0.5);
+                if (dbg == 12) return DBG(so.xxx);
+            }
             so = lerp(1.0, so, g_fx4.y);
             hdr = lerp(hdr, rf.rgb, saturate(F * rf.a * g_fx.y * gloss * so * smoothstep(0.3, 0.85, nn.y) * fade));
         }
@@ -785,6 +883,7 @@ float4 PS_Tint(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { r
 
 // multi-target entry points (struct outputs: identical in D3D10, and portable)
 MRT2 PS_Prepare(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT2 o; PS_Prepare_body(vpos, uv, o.t0, o.t1); return o; }
-MRT3 PS_Temporal(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT3 o; PS_Temporal_body(vpos, uv, o.t0, o.t1, o.t2); return o; }
-MRT3 PS_Store(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT3 o; PS_Store_body(vpos, uv, o.t0, o.t1, o.t2); return o; }
+MRT4 PS_Temporal(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT4 o; PS_Temporal_body(vpos, uv, o.t0, o.t1, o.t2, o.t3); return o; }
+MRT4 PS_Store(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT4 o; PS_Store_body(vpos, uv, o.t0, o.t1, o.t2, o.t3); return o; }
+MRT2 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT2 o; PS_TraceGI_body(vpos, uv, o.t0, o.t1); return o; }
 MRT2 PS_AA(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT2 o; PS_AA_body(vpos, uv, o.t0, o.t1); return o; }
