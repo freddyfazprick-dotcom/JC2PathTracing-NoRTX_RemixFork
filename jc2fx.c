@@ -27,6 +27,7 @@
 #include <stdarg.h>
 #include <math.h>
 #include "jc2fx_effects.h"
+#include "jc2fx_effects_safe.h"
 
 /* ================================================================== logging & config */
 static FILE *g_log;
@@ -38,7 +39,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM;
+    int borderless, lockMouse, hueTM, giRays, shaderCache; float emissiveGI, specOcc;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -94,6 +95,10 @@ static void load_config(void)
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
     cfg.contact = ini_float(ini, "ContactShadows", "0.6");
+    cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 4, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
+    cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
+    cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
+    cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
     if (!cfg.depth) cfg.gi = cfg.refl = 0;
     logf_("config: Mode=%d GI=%d Reflections=%d Depth=%d Sharpen=%.2f Vignette=%.2f GIStrength=%.2f AOStrength=%.2f "
           "RayLength=%.1f Thickness=%.2f ReflStrength=%.2f DepthNear=%.2f FOV=%.1f TemporalMax=%.0f Debug=%d",
@@ -1001,9 +1006,80 @@ static void load_lut(void)
     free(data);
 }
 
+/* ---- v4.22 shader cache + fallback ---- */
+static unsigned fnv1a(const void *p, size_t n, unsigned h) { const unsigned char *b = p; while (n--) { h ^= *b++; h *= 16777619u; } return h; }
+static void fx_release_shaders(void)
+{
+    if (fx.vs) { ID3D10VertexShader_Release(fx.vs); fx.vs = NULL; }
+    for (int i = 0; i < PS_COUNT; i++) if (k_ps_names[i] && fx.ps[i]) { ID3D10PixelShader_Release(fx.ps[i]); fx.ps[i] = NULL; }
+}
+static BOOL fx_core_ok(void)
+{
+    return fx.vs && fx.ps[PS_COMPOSITE] && fx.ps[PS_TINT] && fx.ps[PS_PREFILTER] && fx.ps[PS_ADAPT] && fx.ps[PS_FINAL] && fx.ps[PS_SHAFTS] && fx.ps[PS_AA];
+}
+static BOOL fx_build_shaders(PFN_D3DCompile compile, const char *src, const char *what)
+{
+    size_t len = strlen(src);
+    unsigned h = fnv1a(src, len, 2166136261u) ^ (unsigned)(PS_COUNT * 7919);
+    char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\JC2FX_shadercache.bin", g_dir);
+    /* 1. cache: "JFXC", hash, entry count, then per entry (VS, then each pixel shader) a size and the bytecode */
+    if (cfg.shaderCache) {
+        FILE *f = fopen(path, "rb"); unsigned hdr[3];
+        if (f && fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x4358464au && hdr[1] == h && hdr[2] == (unsigned)PS_COUNT + 1) {
+            BOOL ok = TRUE;
+            for (int i = -1; i < PS_COUNT && ok; i++) {
+                unsigned n; if (fread(&n, 4, 1, f) != 1 || n > (8u << 20)) { ok = FALSE; break; }
+                if (!n) continue;
+                void *b = malloc(n); if (!b || fread(b, 1, n, f) != n) { free(b); ok = FALSE; break; }
+                if (i < 0) ID3D10Device_CreateVertexShader(fx.dev, b, n, &fx.vs);
+                else if (k_ps_names[i]) ID3D10Device_CreatePixelShader(fx.dev, b, n, &fx.ps[i]);
+                free(b);
+            }
+            fclose(f); f = NULL;
+            if (ok && fx_core_ok()) { logf_("effect shaders loaded from the shader cache (%s)", what); return TRUE; }
+            fx_release_shaders();
+        }
+        if (f) fclose(f);
+    }
+    /* 2. compile */
+    LARGE_INTEGER t0, t1, qf; QueryPerformanceCounter(&t0); QueryPerformanceFrequency(&qf);
+    ID3DBlob *bl[PS_COUNT + 1]; memset(bl, 0, sizeof bl); ID3DBlob *err = NULL;
+    if (FAILED(compile(src, len, "jc2fx", NULL, NULL, "FullscreenVS", "vs_4_0", 0, 0, &bl[0], &err))) {
+        logf_("vertex shader compile failed: %s", err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?"); if (err) ID3D10Blob_Release(err);
+        return FALSE;
+    }
+    ID3D10Device_CreateVertexShader(fx.dev, ID3D10Blob_GetBufferPointer(bl[0]), ID3D10Blob_GetBufferSize(bl[0]), &fx.vs);
+    for (int i = 0; i < PS_COUNT; i++) {
+        if (!k_ps_names[i]) continue;
+        err = NULL;
+        if (FAILED(compile(src, len, "jc2fx", NULL, NULL, k_ps_names[i], "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bl[i + 1], &err))) {
+            logf_("compile %s failed (%s): %s", k_ps_names[i], what, err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?");
+            if (err) ID3D10Blob_Release(err);
+            bl[i + 1] = NULL; continue;
+        }
+        ID3D10Device_CreatePixelShader(fx.dev, ID3D10Blob_GetBufferPointer(bl[i + 1]), ID3D10Blob_GetBufferSize(bl[i + 1]), &fx.ps[i]);
+    }
+    QueryPerformanceCounter(&t1);
+    BOOL ok = fx_core_ok();
+    logf_("effect shaders compiled (%s) in %.2f s%s", what, (double)(t1.QuadPart - t0.QuadPart) / (double)qf.QuadPart, ok ? "" : " - core passes missing");
+    if (ok && cfg.shaderCache) {
+        FILE *f = fopen(path, "wb");
+        if (f) {
+            unsigned hdr[3] = {0x4358464au, h, (unsigned)PS_COUNT + 1}; fwrite(hdr, 4, 3, f);
+            for (int i = 0; i <= PS_COUNT; i++) {
+                unsigned n = bl[i] ? (unsigned)ID3D10Blob_GetBufferSize(bl[i]) : 0; fwrite(&n, 4, 1, f);
+                if (n) fwrite(ID3D10Blob_GetBufferPointer(bl[i]), 1, n, f);
+            }
+            fclose(f);
+        }
+    }
+    for (int i = 0; i <= PS_COUNT; i++) if (bl[i]) ID3D10Blob_Release(bl[i]);
+    return ok;
+}
+
 static BOOL fx_init(IDXGISwapChain *sc)
 {
-    HRESULT hr; ID3D10Texture2D *bb = NULL; ID3DBlob *vsb = NULL, *err = NULL;
+    HRESULT hr; ID3D10Texture2D *bb = NULL;
     if (FAILED(hr = IDXGISwapChain_GetDevice(sc, &IID_ID3D10Device, (void **)&fx.dev))) { logf_("GetDevice failed 0x%08lx", hr); return FALSE; }
     if (FAILED(hr = IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) { logf_("GetBuffer failed 0x%08lx", hr); return FALSE; }
     D3D10_TEXTURE2D_DESC td; ID3D10Texture2D_GetDesc(bb, &td);
@@ -1020,22 +1096,21 @@ static BOOL fx_init(IDXGISwapChain *sc)
     HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); if (!dc) dc = LoadLibraryA("d3dcompiler_43.dll");
     PFN_D3DCompile compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : NULL;
     if (!compile) { logf_("no D3DCompile available"); return FALSE; }
-    size_t len = strlen(k_fx_src);
-    if (FAILED(compile(k_fx_src, len, "jc2fx", NULL, NULL, "FullscreenVS", "vs_4_0", 0, 0, &vsb, &err))) {
-        logf_("vertex shader compile failed: %s", err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?"); return FALSE;
+    /* v4.22: the effect shaders come from the shader cache when it matches this build; otherwise they are compiled.
+       If the current effect source does not compile on this PC, the v4.20 shaders (known to compile) are used. */
+    if (!fx_build_shaders(compile, k_fx_src, "current")) {
+        fx_release_shaders();
+        logf_("the v4.22 effect shaders failed to compile (see above) - falling back to the v4.20 effect shaders");
+        if (!fx_build_shaders(compile, k_fx_src_safe, "v4.20 fallback")) { logf_("core shaders unavailable"); return FALSE; }
     }
-    ID3D10Device_CreateVertexShader(fx.dev, ID3D10Blob_GetBufferPointer(vsb), ID3D10Blob_GetBufferSize(vsb), &fx.vs);
-    ID3D10Blob_Release(vsb);
-    for (int i = 0; i < PS_COUNT; i++) if (k_ps_names[i]) fx.ps[i] = compile_ps(compile, k_fx_src, len, k_ps_names[i]);
     fx.ps[PS_DEPTHCOPY] = compile_ps(compile, k_depthcopy_src, strlen(k_depthcopy_src), "PS");
-    if (!fx.vs || !fx.ps[PS_COMPOSITE] || !fx.ps[PS_TINT] || !fx.ps[PS_PREFILTER] || !fx.ps[PS_ADAPT] || !fx.ps[PS_FINAL] || !fx.ps[PS_SHAFTS] || !fx.ps[PS_AA]) { logf_("core shaders unavailable"); return FALSE; }
 
     D3D10_SAMPLER_DESC sd; memset(&sd, 0, sizeof sd);
     sd.AddressU = sd.AddressV = sd.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D10_FLOAT32_MAX;
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sPoint);
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sLinear);
     D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = 320; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+    bd.ByteWidth = 336; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
     D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
     D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
     D3D10_BLEND_DESC bld; memset(&bld, 0, sizeof bld); for (int i = 0; i < 8; i++) bld.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
@@ -1174,7 +1249,7 @@ static void fb_check(void)
 static void fx_render_inner(IDXGISwapChain *sc);
 /* v4.12 frame capture (F11): the game's colour image before JC2FX, the scene depth JC2FX uses, the final image and the
    constants, written next to the game as JC2FX_capture_NNN_*.raw + .txt, so effects can be tested offline on a real frame */
-static float g_lastCB[80];
+static float g_lastCB[84];
 static BOOL read_tex(ID3D10Texture2D *src, const char *path, UINT bpp)
 {
     D3D10_TEXTURE2D_DESC d; ID3D10Texture2D_GetDesc(src, &d);
@@ -1209,7 +1284,7 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
         if (f) {
             fprintf(f, "width %u\nheight %u\nscene rgba8 (game colour before JC2FX)\ndepth_valid %d (r32f, reversed-Z as JC2 stores it)\nframe %llu\nconstants",
                     fx.w, fx.h, b, fx.frames);
-            for (int k = 0; k < 80; k++) fprintf(f, "%s%.9g", k % 4 ? " " : "\n", g_lastCB[k]);
+            for (int k = 0; k < 84; k++) fprintf(f, "%s%.9g", k % 4 ? " " : "\n", g_lastCB[k]);
             fprintf(f, "\n"); fclose(f);
         }
         logf_("frame capture %03d: scene %s, depth %s", idx, a ? "saved" : "FAILED", b ? "saved" : "not available (no scene depth this frame)");
@@ -1344,7 +1419,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
         BOOL cl = cam.valid && cam.frame == g_frameNo + 1;           /* camera captured this frame */
         float sv[3] = {0, 0, 0};
         for (int i = 0; i < 3; i++) sv[i] = cam.sun[0] * cam.axis[i][0] + cam.sun[1] * cam.axis[i][1] + cam.sun[2] * cam.axis[i][2];
-        float v[80] = { (float)fx.w, (float)fx.h, 1.0f / fx.w, 1.0f / fx.h,
+        float v[84] = { (float)fx.w, (float)fx.h, 1.0f / fx.w, 1.0f / fx.h,
                         hw, hh, 1.0f / hw, 1.0f / hh,
                         cl ? cam.tanHalf : tanf(cfg.fov * 0.5f * 3.14159265f / 180.0f), cl ? cam.aspect : (float)fx.w / (float)fx.h,
                         cl ? cam.nearZ : cfg.nearPlane, 2000.0f,
@@ -1353,7 +1428,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)cfg.debug,
                         cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt,
                         dt, cfg.night, cfg.chroma, (float)live,
-                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, 0.0f,
+                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, (float)cfg.giRays,
                         cam.axis[0][0], cam.axis[0][1], cam.axis[0][2], cam.campos[0],
                         cam.axis[1][0], cam.axis[1][1], cam.axis[1][2], cam.campos[1],
                         cam.axis[2][0], cam.axis[2][1], cam.axis[2][2], cam.campos[2],
@@ -1364,7 +1439,8 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cam.prevVP[8], cam.prevVP[9], cam.prevVP[10], cam.prevVP[11],
                         cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
                         (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, (float)cfg.hueTM,
-                        fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN };
+                        fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN,
+                        cfg.emissiveGI, cfg.specOcc, 0.0f, 0.0f };
         memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
     capture_frame(sc, 0);
@@ -1603,7 +1679,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.21 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.22 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

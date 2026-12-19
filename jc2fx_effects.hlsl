@@ -11,7 +11,7 @@ cbuffer P : register(b0)
     float4 g_fx2;      // enableGI, enableRefl, temporalMax, debug
     float4 g_phys;     // visibility (km), aerial strength, glare strength, eye-adaptation strength
     float4 g_phys2;    // frame time (s), night-vision strength, colour (chromatic) adaptation, depth valid
-    float4 g_fx3;      // anti-aliasing, sun shafts strength, deband, unused
+    float4 g_fx3;      // anti-aliasing, sun shafts strength, deband, GI rays per pixel
     // engine data link (captured from JC2's own constant buffers; see jc2fx.c)
     float4 g_ax0, g_ax1, g_ax2;   // camera axes (world -> view rows) in xyz, camera position in w
     float4 g_sun;                 // direction toward the sun in view space, w = valid and above the horizon
@@ -19,6 +19,7 @@ cbuffer P : register(b0)
     float4 g_pvp0, g_pvp1, g_pvp2, g_pvp3;   // previous frame's view-projection (rows)
     float4 g_link;                // x = temporal reprojection valid, y = contact shadow strength, z = temporal AA on
     float4 g_fox;                 // camera stage: x = LUT strength, y = sensor noise, z = lateral chromatic aberration, w = LUT size
+    float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength, zw unused
 };
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
@@ -162,6 +163,10 @@ void PS_Prepare_body(float4 vpos, float2 uv, out float4 oND, out float4 oRad)
     oND = float4(n, c.z);
     float3 lin = ToLinear(t1.SampleLevel(sLinear, uv, 0).rgb);
     float3 hdr = lerp(lin, InvTM(lin), 0.6) + t2.SampleLevel(sPoint, uv, 0).rgb * EstimateAlbedo(lin) * 0.25 * g_gi.x;
+    // v4.22 emissive sources: lamps, fires, neon and lit windows are the brightest pixels on screen. Their recovered
+    // HDR energy is fed into the bounce at full strength, so every light source lights the surfaces its rays reach.
+    float le = Luma(lin);
+    if (!IsSky(c.z)) hdr += InvTM(lin) * smoothstep(0.82, 0.98, le) * g_fx4.x;
     oRad = float4(IsSky(c.z) ? hdr * 0.5 : hdr, 1.0);
 }
 
@@ -208,7 +213,8 @@ float4 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float maxDist = g_gi.z * (1.0 + nd.w * 0.02), aoR = 1.5 * (1.0 + nd.w * 0.01);
     int steps = max(int(16.0 * lerp(1.0, 0.5, saturate(nd.w / (0.2 * g_cam.w)))), 6);
     float3 gi = 0; float vis = 0;
-    [loop] for (uint i = 0u; i < 2u; i++)
+    uint nr = uint(clamp(g_fx3.w, 1.0, 8.0));
+    [loop] for (uint i = 0u; i < nr; i++)
     {
         float3 r = Rand3(vpos.xy, i); float3 dir = CosineHemisphere(n, r.xy);
         float2 huv; float ht;
@@ -220,7 +226,7 @@ float4 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         }
         else vis += 1.0;
     }
-    return float4(gi * 0.5, vis * 0.5);
+    return float4(gi / float(nr), vis / float(nr));
 }
 
 // ---------------------------------------------------------------- 3. reflections: t0 = ND, t1 = radiance
@@ -328,13 +334,14 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         float fade = EffectFade(z);
         float3 lin = ToLinear(c), hdr = InvTM(lin), albedo = EstimateAlbedo(lin);
         float l = Luma(lin);
+        float aoS = 1.0;                                      // visibility for specular occlusion (v4.22)
         if (g_fx2.x > 0.5)
         {
             float4 gi = Upsample(t1, uv, z);
             gi.rgb = lerp(Luma(gi.rgb).xxx, gi.rgb, 0.45);      // screen-space bounce is view dependent: keep its colour subtle
             if (dbg == 3) return DBG(ToGamma(TM(gi.rgb * g_gi.x)));
             if (dbg == 4) return DBG(pow(saturate(gi.a), 1.6).xxx);
-            float ao = pow(saturate(gi.a), 1.6);
+            float ao = pow(saturate(gi.a), 1.6); aoS = ao;
             float3 aoMB = lerp(1.0, MultiBounceAO(ao, albedo), g_gi.y * fade * (1.0 - saturate(l * 2.0) * 0.6));
             hdr = hdr * aoMB + albedo * gi.rgb * g_gi.x * fade * Luma(aoMB);
         }
@@ -378,7 +385,12 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                 float d = Luma(t0.SampleLevel(sPoint, uv + o, 0).rgb) - lc; var += d * d;
             }
             float gloss = 1.0 - smoothstep(0.0004, 0.004, var / 4.0 / max(lc * lc, 0.01));
-            hdr = lerp(hdr, rf.rgb, saturate(F * rf.a * g_fx.y * gloss * smoothstep(0.3, 0.85, nn.y) * fade));
+            // specular occlusion (Lagarde & de Rousiers 2014): a reflection cannot be brighter than the share of the
+            // surrounding hemisphere that is open, so creases, corners and the ground under objects stop mirroring
+            float rough = 1.0 - gloss * 0.85;
+            float so = saturate(pow(abs(NoV + aoS), exp2(-16.0 * rough - 1.0)) - 1.0 + aoS);
+            so = lerp(1.0, so, g_fx4.y);
+            hdr = lerp(hdr, rf.rgb, saturate(F * rf.a * g_fx.y * gloss * so * smoothstep(0.3, 0.85, nn.y) * fade));
         }
         return float4(hdr, 1);
     }
