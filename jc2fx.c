@@ -1662,6 +1662,35 @@ HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **pp)
     return hr;
 }
 
+
+/* v4.23: keep the game 4 GB ("large address aware") without any launcher. If Steam has replaced JustCause2.exe with
+   its own copy, the running exe is renamed to JustCause2_steam_original.exe (Windows allows renaming a running
+   program) and a copy with the one header flag set is written in its place. It takes effect from the next launch. */
+static void laa_selfheal(void)
+{
+    char exe[MAX_PATH] = ""; if (!GetModuleFileNameA(NULL, exe, MAX_PATH)) return;
+    const char *base = strrchr(exe, '\\'); base = base ? base + 1 : exe;
+    if (_stricmp(base, "JustCause2.exe") != 0) return;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)dos + dos->e_lfanew);
+    if (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) { logf_("4 GB patch: present"); return; }
+    FILE *f = fopen(exe, "rb"); if (!f) { logf_("4 GB patch: missing, and the exe could not be read"); return; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    unsigned char *b = n > 4096 ? malloc((size_t)n) : NULL;
+    BOOL ok = b && fread(b, 1, (size_t)n, f) == (size_t)n; fclose(f);
+    LONG pe = ok ? *(LONG *)(b + 0x3c) : 0;
+    if (!ok || pe <= 0 || pe + 24 > n || memcmp(b + pe, "PE\0\0", 4) != 0) { free(b); logf_("4 GB patch: missing, exe not recognised"); return; }
+    *(WORD *)(b + pe + 22) |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
+    char tmp[MAX_PATH], orig[MAX_PATH];
+    snprintf(tmp, sizeof tmp, "%s.jc2fx_new", exe);
+    snprintf(orig, sizeof orig, "%.*sJustCause2_steam_original.exe", (int)(base - exe), exe);
+    f = fopen(tmp, "wb"); ok = f && fwrite(b, 1, (size_t)n, f) == (size_t)n; if (f) fclose(f); free(b);
+    if (!ok) { DeleteFileA(tmp); logf_("4 GB patch: missing, could not write the patched copy"); return; }
+    if (!MoveFileExA(exe, orig, MOVEFILE_REPLACE_EXISTING)) { DeleteFileA(tmp); logf_("4 GB patch: missing, could not rename the exe (error %lu)", GetLastError()); return; }
+    if (!MoveFileExA(tmp, exe, 0)) { MoveFileExA(orig, exe, 0); DeleteFileA(tmp); logf_("4 GB patch: missing, could not put the patched exe in place"); return; }
+    logf_("4 GB patch: Steam had replaced JustCause2.exe - patched copy written (active from the NEXT launch; Steam's file kept as JustCause2_steam_original.exe)");
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
 {
     (void)res;
@@ -1679,10 +1708,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.22 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.23 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
+        laa_selfheal();
         load_real();
     } else if (reason == DLL_PROCESS_DETACH) {
         logf_("unloading after %llu frames", fx.frames);
