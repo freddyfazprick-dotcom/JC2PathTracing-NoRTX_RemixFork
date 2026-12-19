@@ -249,6 +249,7 @@ typedef struct { ID3D10Texture2D *tex; IUnknown *id; DXGI_FORMAT dsv, srv; UINT 
 static DepthTex g_depths[32]; static int g_ndepth;
 static ID3D10Texture2D *volatile g_curDepth;   /* device state is shared by all threads: JC2 binds on one thread and draws on seven */
 static IUnknown *volatile g_curId;              /* COM identity of the bound depth buffer (resolved once per bind) */
+static unsigned long long g_snapFrame;   /* frame of the last depth snapshot: effects use only a fresh one */
 static unsigned g_bestDraws;          /* most draws seen on the locked depth buffer before a clear this frame */
 static ID3D10Texture2D *g_lockTex;     /* the scene depth buffer, chosen once and kept (no frame-to-frame switching) */
 static ID3D10Texture2D *g_candTex; static int g_candFrames, g_switchFrames;
@@ -312,6 +313,7 @@ static void forget_texture(ID3D10Texture2D *t)
 }
 
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D_inner(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out);
+static volatile BOOL g_msaaDepth;
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
 {
     LOCK();                                   /* loader threads create textures while the render thread reads the list */
@@ -324,6 +326,11 @@ static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TE
 
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D_inner(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
 {
+    if (cfg.depth && !g_inFx && d && (d->BindFlags & D3D10_BIND_DEPTH_STENCIL) && d->SampleDesc.Count > 1) {
+        logf_("depth texture %ux%u with %u-sample MSAA: JC2FX cannot read it - turn OFF anti-aliasing in JC2's video options "
+              "(and use /msaa=0); JC2FX has its own anti-aliasing", d->Width, d->Height, d->SampleDesc.Count);
+        g_msaaDepth = TRUE;
+    }
     if (!cfg.depth || g_inFx || !d || !out || !(d->BindFlags & D3D10_BIND_DEPTH_STENCIL) || d->SampleDesc.Count > 1 || d->ArraySize != 1)
         return o_CreateTex2D(dev, d, init, out);
     if (g_ndepth >= 32) { memmove(&g_depths[0], &g_depths[1], 31 * sizeof g_depths[0]); g_ndepth = 31; }   /* drop the oldest */
@@ -1041,7 +1048,7 @@ static void depth_snapshot(DepthTex *m)
     ID3D10ShaderResourceView *nul = NULL; ID3D10Device_PSSetShaderResources(fx.dev, 0, 1, &nul);
     ID3D10StateBlock_Apply(fx.sb);
     g_inFx = FALSE;
-    g_snapValid = TRUE;
+    g_snapValid = TRUE; g_snapFrame = fx.frames;
 }
 
 static void fb_check(void)
@@ -1207,7 +1214,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     ID3D10Device_CopyResource(fx.dev, (ID3D10Resource *)fx.scene, (ID3D10Resource *)bb);
     ID3D10Texture2D_Release(bb);
 
-    BOOL live = fx.effects && g_snapValid;
+    BOOL live = fx.effects && g_snapValid && fx.frames - g_snapFrame <= 2;
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     float dt = fx.qpf.QuadPart ? (float)((double)(now.QuadPart - fx.lastT.QuadPart) / (double)fx.qpf.QuadPart) : 0.016f;
     fx.lastT = now;
@@ -1225,7 +1232,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         (float)(fx.frames % 100000), cfg.reflStrength, cfg.sharpen, cfg.vignette,
                         (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)cfg.debug,
                         cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt,
-                        dt, cfg.night, cfg.chroma, (float)(fx.effects && g_snapValid),
+                        dt, cfg.night, cfg.chroma, (float)live,
                         (float)cfg.aa, cfg.shafts, (float)cfg.deband, 0.0f,
                         cam.axis[0][0], cam.axis[0][1], cam.axis[0][2], cam.campos[0],
                         cam.axis[1][0], cam.axis[1][1], cam.axis[1][2], cam.campos[1],
@@ -1274,7 +1281,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     }
     if (cfg.mode == 2) {                                             /* physically based camera / eye */
         RT *r = fx.rt; int cur = (int)(fx.frames & 1), prev = cur ^ 1;
-        ID3D10ShaderResourceView *depth = (fx.effects && g_snapValid) ? r[RT_DEPTH].srv : NULL;
+        ID3D10ShaderResourceView *depth = live ? r[RT_DEPTH].srv : NULL;
         run_pass(PS_PREFILTER, 1, &r[RT_GLARE].rtv, fx.w / 2, fx.h / 2, 1, &r[RT_HDR].srv);
         ID3D10Device_OMSetRenderTargets(fx.dev, 0, NULL, NULL);
         ID3D10Device_GenerateMips(fx.dev, r[RT_GLARE].srv);
@@ -1316,6 +1323,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
         if (live && !wasLive) logf_("frame %llu: scene depth captured - effects RUNNING (GI/AO/reflections/fog)", fx.frames);
         if (!live && wasLive) logf_("frame %llu: scene depth lost - effects paused (menu, loading or cutscene?)", fx.frames);
         wasLive = live;
+        if (g_msaaDepth && DIAG_FRAME(fx.frames)) logf_("NOTE: the game renders the scene with MSAA depth - turn anti-aliasing OFF in JC2's options for GI/AO/reflections/path tracing");
         if (DIAG_FRAME(fx.frames)) {
             unsigned long long fr = fx.frames - lastFrame;
             logf_("frame %llu: %.0f draws per frame on a bound depth buffer since the last report", fx.frames, fr ? (double)(g_dbg.draws - lastDraws) / (double)fr : 0.0);
@@ -1459,7 +1467,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.12 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.13 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
