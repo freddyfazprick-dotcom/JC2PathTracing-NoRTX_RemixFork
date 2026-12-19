@@ -163,7 +163,9 @@ static PFN_CreateTex2D o_CreateTex2D; static PFN_CreateDSV o_CreateDSV;
  * Each stub records which original to call (mov [g_o[slot]], original) and jumps to the hook, so several different
  * implementations of one method (e.g. a locking and a non-locking table) each return to their own original.
  * Functions without that layout (or already hooked by another overlay) fall back to the table patch, and the log says so. */
-enum { S_OMSET, S_CLEAR, S_DRAWIDX, S_DRAW, S_DIDXINST, S_DINST, S_UPD, S_VSCB, S_PSCB, S_PSSET, S_N };
+enum { S_OMSET, S_CLEAR, S_DRAWIDX, S_DRAW, S_DIDXINST, S_DINST, S_UPD, S_VSCB, S_PSCB, S_PSSET,
+       S_OMSET_B, S_CLEAR_B, S_DRAWIDX_B, S_DRAW_B, S_DIDXINST_B, S_DINST_B, S_UPD_B, S_VSCB_B, S_PSCB_B, S_PSSET_B, S_N };
+static __thread int t_inB;   /* inside a second-route hook: a nested call through the first route only passes through */
 static void *volatile g_o[S_N];
 static unsigned char *g_stubs; static int g_nstub;
 static void *g_hookedFn[128]; static int g_nhookedFn;
@@ -371,7 +373,7 @@ static ID3D10Texture2D *dsv_texture(ID3D10DepthStencilView *v)
     return (ID3D10Texture2D *)r;
 }
 
-static void STDMETHODCALLTYPE h_OMSetRT(ID3D10Device *dev, UINT n, ID3D10RenderTargetView *const *rtv, ID3D10DepthStencilView *dsv)
+static void h_OMSetRT_impl(ID3D10Device *dev, UINT n, ID3D10RenderTargetView *const *rtv, ID3D10DepthStencilView *dsv, PFN_OMSetRT orig_)
 {
     if (!g_inFx) tally(S_OMSET);
     if (!g_inFx) {
@@ -379,8 +381,10 @@ static void STDMETHODCALLTYPE h_OMSetRT(ID3D10Device *dev, UINT n, ID3D10RenderT
         g_dbg.omsets++;
         if (dsv) { g_dbg.omsetsDsv++; if (find_depth((ID3D10Resource *)g_curDepth)) g_dbg.omMatched++; }
     }
-    o_OMSetRT(dev, n, rtv, dsv);
+    orig_(dev, n, rtv, dsv);
 }
+static void STDMETHODCALLTYPE h_OMSetRT(ID3D10Device *dev, UINT n, ID3D10RenderTargetView *const *rtv, ID3D10DepthStencilView *dsv) { if (t_inB) { o_OMSetRT(dev, n, rtv, dsv); return; } h_OMSetRT_impl(dev, n, rtv, dsv, o_OMSetRT); }
+static void STDMETHODCALLTYPE h_OMSetRT_B(ID3D10Device *dev, UINT n, ID3D10RenderTargetView *const *rtv, ID3D10DepthStencilView *dsv) { t_inB++; h_OMSetRT_impl(dev, n, rtv, dsv, (PFN_OMSetRT)g_o[S_OMSET_B]); t_inB--; }
 #define DIAG_FRAME(f) ((f) == 120 || (f) == 1200 || ((f) >= 3600 && (f) % 3600 == 0))
 /* ------------------------------------------------------------------ shader logger (v4.7)
  * Pixel shaders are recognised by fingerprints of the Engine Remaster v10 code in their bytecode (exact constants used only
@@ -441,11 +445,13 @@ static HRESULT STDMETHODCALLTYPE h_CreatePS(ID3D10Device *dev, const void *code,
     }
     return hr;
 }
-static void STDMETHODCALLTYPE h_PSSet(ID3D10Device *dev, ID3D10PixelShader *ps)
+static void h_PSSet_impl(ID3D10Device *dev, ID3D10PixelShader *ps, PFN_PSSet orig_)
 {
     if (!g_inFx) t_curKind = ps ? psk_find(ps) : 0;
-    o_PSSet(dev, ps);
+    orig_(dev, ps);
 }
+static void STDMETHODCALLTYPE h_PSSet(ID3D10Device *dev, ID3D10PixelShader *ps) { if (t_inB) { o_PSSet(dev, ps); return; } h_PSSet_impl(dev, ps, o_PSSet); }
+static void STDMETHODCALLTYPE h_PSSet_B(ID3D10Device *dev, ID3D10PixelShader *ps) { t_inB++; h_PSSet_impl(dev, ps, (PFN_PSSet)g_o[S_PSSET_B]); t_inB--; }
 static void shader_probe(ID3D10Device *dev)
 {
     int k = t_curKind;
@@ -475,10 +481,18 @@ static void count_draw(void)
         if (e) { e->draws++; g_dbg.drawsMatched++; if (cfg.camLink && e->tex == g_lockTex) try_capture(); }
     }
 }
-static void STDMETHODCALLTYPE h_DrawIndexed(ID3D10Device *dev, UINT c, UINT s, INT b) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); o_DrawIndexed(dev, c, s, b); }
-static void STDMETHODCALLTYPE h_Draw(ID3D10Device *dev, UINT c, UINT s) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); o_Draw(dev, c, s); }
-static void STDMETHODCALLTYPE h_DrawIdxInst(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); o_DrawIdxInst(dev, ic, n, si, bv, sinst); }
-static void STDMETHODCALLTYPE h_DrawInst(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); o_DrawInst(dev, vc, n, sv, sinst); }
+static void h_DrawIndexed_impl(ID3D10Device *dev, UINT c, UINT s, INT b, PFN_DrawIndexed orig_) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); orig_(dev, c, s, b); }
+static void STDMETHODCALLTYPE h_DrawIndexed(ID3D10Device *dev, UINT c, UINT s, INT b) { if (t_inB) { o_DrawIndexed(dev, c, s, b); return; } h_DrawIndexed_impl(dev, c, s, b, o_DrawIndexed); }
+static void STDMETHODCALLTYPE h_DrawIndexed_B(ID3D10Device *dev, UINT c, UINT s, INT b) { t_inB++; h_DrawIndexed_impl(dev, c, s, b, (PFN_DrawIndexed)g_o[S_DRAWIDX_B]); t_inB--; }
+static void h_Draw_impl(ID3D10Device *dev, UINT c, UINT s, PFN_Draw orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, c, s); }
+static void STDMETHODCALLTYPE h_Draw(ID3D10Device *dev, UINT c, UINT s) { if (t_inB) { o_Draw(dev, c, s); return; } h_Draw_impl(dev, c, s, o_Draw); }
+static void STDMETHODCALLTYPE h_Draw_B(ID3D10Device *dev, UINT c, UINT s) { t_inB++; h_Draw_impl(dev, c, s, (PFN_Draw)g_o[S_DRAW_B]); t_inB--; }
+static void h_DrawIdxInst_impl(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst, PFN_DrawIdxInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, ic, n, si, bv, sinst); }
+static void STDMETHODCALLTYPE h_DrawIdxInst(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { if (t_inB) { o_DrawIdxInst(dev, ic, n, si, bv, sinst); return; } h_DrawIdxInst_impl(dev, ic, n, si, bv, sinst, o_DrawIdxInst); }
+static void STDMETHODCALLTYPE h_DrawIdxInst_B(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { t_inB++; h_DrawIdxInst_impl(dev, ic, n, si, bv, sinst, (PFN_DrawIdxInst)g_o[S_DIDXINST_B]); t_inB--; }
+static void h_DrawInst_impl(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst, PFN_DrawInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, vc, n, sv, sinst); }
+static void STDMETHODCALLTYPE h_DrawInst(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { if (t_inB) { o_DrawInst(dev, vc, n, sv, sinst); return; } h_DrawInst_impl(dev, vc, n, sv, sinst, o_DrawInst); }
+static void STDMETHODCALLTYPE h_DrawInst_B(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { t_inB++; h_DrawInst_impl(dev, vc, n, sv, sinst, (PFN_DrawInst)g_o[S_DINST_B]); t_inB--; }
 
 
 /* ================================================================== engine data link
@@ -549,24 +563,30 @@ static HRESULT STDMETHODCALLTYPE h_CreateBuffer(ID3D10Device *dev, const D3D10_B
     }
     return hr;
 }
-static void STDMETHODCALLTYPE h_UpdateSub(ID3D10Device *dev, ID3D10Resource *r, UINT sub, const D3D10_BOX *box, const void *src, UINT rp, UINT dp)
+static void h_UpdateSub_impl(ID3D10Device *dev, ID3D10Resource *r, UINT sub, const D3D10_BOX *box, const void *src, UINT rp, UINT dp, PFN_UpdateSub orig_)
 {
     LOCK();
     CBShadow *e = cb_find((ID3D10Buffer *)r, FALSE);
     if (e && e->size && !box && sub == 0 && src) memcpy(e->data, src, e->size < 512 ? e->size : 512);
     UNLOCK();
-    o_UpdateSub(dev, r, sub, box, src, rp, dp);
+    orig_(dev, r, sub, box, src, rp, dp);
 }
-static void STDMETHODCALLTYPE h_VSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b)
+static void STDMETHODCALLTYPE h_UpdateSub(ID3D10Device *dev, ID3D10Resource *r, UINT sub, const D3D10_BOX *box, const void *src, UINT rp, UINT dp) { if (t_inB) { o_UpdateSub(dev, r, sub, box, src, rp, dp); return; } h_UpdateSub_impl(dev, r, sub, box, src, rp, dp, o_UpdateSub); }
+static void STDMETHODCALLTYPE h_UpdateSub_B(ID3D10Device *dev, ID3D10Resource *r, UINT sub, const D3D10_BOX *box, const void *src, UINT rp, UINT dp) { t_inB++; h_UpdateSub_impl(dev, r, sub, box, src, rp, dp, (PFN_UpdateSub)g_o[S_UPD_B]); t_inB--; }
+static void h_VSSetCB_impl(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b, PFN_SetCB orig_)
 {
     if (!g_inFx && b && start <= 1 && start + n > 1) g_vsCB1 = b[1 - start];
-    o_VSSetCB(dev, start, n, b);
+    orig_(dev, start, n, b);
 }
-static void STDMETHODCALLTYPE h_PSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b)
+static void STDMETHODCALLTYPE h_VSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b) { if (t_inB) { o_VSSetCB(dev, start, n, b); return; } h_VSSetCB_impl(dev, start, n, b, o_VSSetCB); }
+static void STDMETHODCALLTYPE h_VSSetCB_B(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b) { t_inB++; h_VSSetCB_impl(dev, start, n, b, (PFN_SetCB)g_o[S_VSCB_B]); t_inB--; }
+static void h_PSSetCB_impl(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b, PFN_SetCB orig_)
 {
     if (!g_inFx && b && start == 0 && n > 0) g_psCB0 = b[0];
-    o_PSSetCB(dev, start, n, b);
+    orig_(dev, start, n, b);
 }
+static void STDMETHODCALLTYPE h_PSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b) { if (t_inB) { o_PSSetCB(dev, start, n, b); return; } h_PSSetCB_impl(dev, start, n, b, o_PSSetCB); }
+static void STDMETHODCALLTYPE h_PSSetCB_B(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b) { t_inB++; h_PSSetCB_impl(dev, start, n, b, (PFN_SetCB)g_o[S_PSCB_B]); t_inB--; }
 
 /* camera state shared with the shaders */
 static struct {
@@ -646,7 +666,7 @@ static void depth_snapshot(DepthTex *src);
    geometry closer than the sky, not one constant value. Effects run only while that check passes. */
 static ID3D10Texture2D *g_fbStage[2]; static int g_fbPending = -1; static unsigned long long g_fbAt;
 static BOOL g_fbValid, g_fbUsed, g_fbLogged;
-static void STDMETHODCALLTYPE h_ClearDSV(ID3D10Device *dev, ID3D10DepthStencilView *v, UINT flags, FLOAT depth, UINT8 stencil)
+static void h_ClearDSV_impl(ID3D10Device *dev, ID3D10DepthStencilView *v, UINT flags, FLOAT depth, UINT8 stencil, PFN_ClearDSV orig_)
 {
     if (!g_inFx && (flags & D3D10_CLEAR_DEPTH)) {
         DepthTex *e = find_depth((ID3D10Resource *)dsv_texture(v));
@@ -657,10 +677,40 @@ static void STDMETHODCALLTYPE h_ClearDSV(ID3D10Device *dev, ID3D10DepthStencilVi
             e->lastDraws = e->draws > e->lastDraws ? e->draws : e->lastDraws; e->draws = 0;
         }
     }
-    o_ClearDSV(dev, v, flags, depth, stencil);
+    orig_(dev, v, flags, depth, stencil);
 }
+static void STDMETHODCALLTYPE h_ClearDSV(ID3D10Device *dev, ID3D10DepthStencilView *v, UINT flags, FLOAT depth, UINT8 stencil) { if (t_inB) { o_ClearDSV(dev, v, flags, depth, stencil); return; } h_ClearDSV_impl(dev, v, flags, depth, stencil, o_ClearDSV); }
+static void STDMETHODCALLTYPE h_ClearDSV_B(ID3D10Device *dev, ID3D10DepthStencilView *v, UINT flags, FLOAT depth, UINT8 stencil) { t_inB++; h_ClearDSV_impl(dev, v, flags, depth, stencil, (PFN_ClearDSV)g_o[S_CLEAR_B]); t_inB--; }
 
 static ID3D10Device *g_dev; static void **g_devVt;
+
+/* v4.10: the game's device table changes after start (d3d11 switches to its thread-safe entry points once the device's
+   multithread protection is used). Whatever function an entry points to now gets hooked through the second route. */
+static void heal_hooks(void)
+{
+    static const struct { int idx, slot; void *hook; const char *name; } m[] = {
+        { VTIDX(ID3D10DeviceVtbl, OMSetRenderTargets), S_OMSET_B, (void *)h_OMSetRT_B, "OMSetRenderTargets" },
+        { VTIDX(ID3D10DeviceVtbl, ClearDepthStencilView), S_CLEAR_B, (void *)h_ClearDSV_B, "ClearDepthStencilView" },
+        { VTIDX(ID3D10DeviceVtbl, PSSetShader), S_PSSET_B, (void *)h_PSSet_B, "PSSetShader" },
+        { VTIDX(ID3D10DeviceVtbl, DrawIndexed), S_DRAWIDX_B, (void *)h_DrawIndexed_B, "DrawIndexed" },
+        { VTIDX(ID3D10DeviceVtbl, Draw), S_DRAW_B, (void *)h_Draw_B, "Draw" },
+        { VTIDX(ID3D10DeviceVtbl, DrawIndexedInstanced), S_DIDXINST_B, (void *)h_DrawIdxInst_B, "DrawIndexedInstanced" },
+        { VTIDX(ID3D10DeviceVtbl, DrawInstanced), S_DINST_B, (void *)h_DrawInst_B, "DrawInstanced" },
+        { VTIDX(ID3D10DeviceVtbl, UpdateSubresource), S_UPD_B, (void *)h_UpdateSub_B, "UpdateSubresource" },
+        { VTIDX(ID3D10DeviceVtbl, VSSetConstantBuffers), S_VSCB_B, (void *)h_VSSetCB_B, "VSSetConstantBuffers" },
+        { VTIDX(ID3D10DeviceVtbl, PSSetConstantBuffers), S_PSCB_B, (void *)h_PSSetCB_B, "PSSetConstantBuffers" } };
+    if (!g_devVt) return;
+    for (int k = 0; k < (int)(sizeof m / sizeof m[0]); k++) {
+        if (!cfg.camLink && (m[k].slot == S_UPD_B || m[k].slot == S_VSCB_B || m[k].slot == S_PSCB_B)) continue;
+        void *fn = g_devVt[m[k].idx]; BOOL ours = is_stub(fn);
+        for (int i = 0; i < g_nhookedFn && !ours; i++) if (g_hookedFn[i] == fn) ours = TRUE;
+        if (ours) continue;
+        char mb[160];
+        if (g_o[m[k].slot]) { logf_("hook repair: %s moved again (to %s) - not followed", m[k].name, module_of(fn, mb, sizeof mb)); continue; }
+        const char *r = hook_method(g_devVt, m[k].idx, m[k].slot, m[k].hook);
+        logf_("hook repair: the game's %s now goes through %s - hooked (%s)", m[k].name, module_of(fn, mb, sizeof mb), r);
+    }
+}
 /* v4.8: are the hooks still in place? another program (overlay, recorder) can overwrite a patched function or the
    game's table entry; the game's state calls (render targets, shaders) then bypass JC2FX */
 static void check_hooks(void)
@@ -1055,6 +1105,7 @@ static void fx_render(IDXGISwapChain *sc)
     }
     typedef void (STDMETHODCALLTYPE *PFN_Lock)(void *);
     if (mt) ((PFN_Lock)(*(void ***)mt)[3])(mt);       /* Enter */
+    { static unsigned long long hf; hf++; if (hf % 10 == 0 && (hf < 1200 || hf % 3600 == 0)) heal_hooks(); }
     fx_render_inner(sc);
     if (mt) ((PFN_Lock)(*(void ***)mt)[4])(mt);       /* Leave */
 }
@@ -1357,7 +1408,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.9 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.10 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
