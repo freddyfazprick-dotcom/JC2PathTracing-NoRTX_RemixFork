@@ -40,7 +40,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs;
 } cfg;
 
 static void logf_(const char *fmt, ...)
@@ -82,7 +82,7 @@ static void load_config(void)
     cfg.night = ini_float(ini, "NightVision", "0.35");
     cfg.chroma = ini_float(ini, "ColourAdaptation", "0.0");   /* off: white balance must not depend on the view */
     cfg.aa = GetPrivateProfileIntA("JC2FX", "AntiAliasing", 1, ini);
-    cfg.shafts = ini_float(ini, "SunShafts", "0.5");
+    cfg.shafts = ini_float(ini, "SunShafts", "0.35");
     cfg.depthFallback = GetPrivateProfileIntA("JC2FX", "DepthAtPresent", 1, ini);
     cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
     cfg.grain = ini_float(ini, "SensorNoise", "0.25");
@@ -97,6 +97,7 @@ static void load_config(void)
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
     cfg.contact = ini_float(ini, "ContactShadows", "0.6");
     cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 4, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
+    cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "3.0");
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
@@ -1445,6 +1446,73 @@ static void fx_render(IDXGISwapChain *sc)
     fx_render_inner(sc);
     if (mt) ((PFN_Lock)(*(void ***)mt)[4])(mt);       /* Leave */
 }
+/* v4.31 frame budget, in the spirit of Fox Engine: the CPU reads back what JC2FX costs on the GPU every frame (timestamp
+   queries, read a few frames late so nothing ever waits) and decides how much work the next frames get. Light-bounce
+   rays are the expensive, temporally accumulated part, so they are what scales: over budget -> fewer rays (the 16-frame
+   accumulation hides it), comfortably under -> back up to GIRays. Frame-time statistics go into the log. */
+#define GQ_N 6
+static struct { ID3D10Query *dis, *a, *b; int state; } g_gq[GQ_N];
+static int g_gqi, g_gqOk = -1;
+static float g_gpuMs = -1.0f, g_gpuMsMax, g_raysNow = 4.0f;
+static double g_ftSum, g_ftWorst; static unsigned g_ftN, g_ftSlow, g_budgetDown, g_budgetUp;
+static void gq_init(void)
+{
+    if (g_gqOk >= 0) return;
+    g_gqOk = 1; g_raysNow = (float)cfg.giRays;
+    D3D10_QUERY_DESC qd = { D3D10_QUERY_TIMESTAMP_DISJOINT, 0 }, qt = { D3D10_QUERY_TIMESTAMP, 0 };
+    for (int i = 0; i < GQ_N && g_gqOk; i++)
+        if (FAILED(ID3D10Device_CreateQuery(fx.dev, &qd, &g_gq[i].dis)) || FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].a)) ||
+            FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].b))) g_gqOk = 0;
+    logf_("frame budget: %s (GPUBudgetMs %.1f, GIRays up to %d)", g_gqOk ? "GPU timing on" : "GPU timing NOT available - fixed GIRays", cfg.budgetMs, cfg.giRays);
+}
+static void gq_collect(void)
+{
+    for (int k = 0; k < GQ_N; k++) {
+        if (g_gq[k].state != 2) continue;
+        D3D10_QUERY_DATA_TIMESTAMP_DISJOINT dj; UINT64 ta, tb;
+        if (ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_gq[k].dis, &dj, sizeof dj, D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_gq[k].a, &ta, sizeof ta, D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_gq[k].b, &tb, sizeof tb, D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        g_gq[k].state = 0;
+        if (dj.Disjoint || !dj.Frequency || tb < ta) continue;
+        float ms = (float)((double)(tb - ta) * 1000.0 / (double)dj.Frequency);
+        if (ms > 100.0f) continue;
+        g_gpuMs = g_gpuMs < 0 ? ms : g_gpuMs * 0.9f + ms * 0.1f;
+        if (ms > g_gpuMsMax) g_gpuMsMax = ms;
+    }
+}
+static void gq_begin(void)
+{
+    gq_init(); if (!g_gqOk) return;
+    gq_collect();
+    if (g_gq[g_gqi].state != 0) return;              /* still in flight: skip timing this frame */
+    ID3D10Asynchronous_Begin((ID3D10Asynchronous *)g_gq[g_gqi].dis);
+    ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].a);
+    g_gq[g_gqi].state = 1;
+}
+static void gq_end(void)
+{
+    if (!g_gqOk || g_gq[g_gqi].state != 1) return;
+    ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].b);
+    ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].dis);
+    g_gq[g_gqi].state = 2; g_gqi = (g_gqi + 1) % GQ_N;
+    /* the controller: decide every 30 frames, with a dead band so it never oscillates */
+    if (fx.frames % 30 == 0 && g_gpuMs > 0 && cfg.budgetMs > 0) {
+        if (g_gpuMs > cfg.budgetMs && g_raysNow > 1.0f) { g_raysNow -= 1.0f; g_budgetDown++; }
+        else if (g_gpuMs < cfg.budgetMs * 0.6f && g_raysNow < (float)cfg.giRays) { g_raysNow += 1.0f; g_budgetUp++; }
+    }
+}
+static void frame_stats(float dt)
+{
+    if (dt <= 0 || dt > 1.0f) return;                /* loading screens and pauses are not frames */
+    g_ftSum += dt; g_ftN++; if (dt > g_ftWorst) g_ftWorst = dt; if (dt > 1.0 / 30.0) g_ftSlow++;
+    if (DIAG_FRAME(fx.frames) && g_ftN) {
+        logf_("performance: %.1f fps average, slowest frame %.1f ms, %u frames slower than 30 fps (of %u); JC2FX GPU time %.2f ms (peak %.2f), GI rays now %.0f of %d (budget %.1f ms: %u steps down, %u up)",
+              g_ftN / g_ftSum, g_ftWorst * 1000.0, g_ftSlow, g_ftN, g_gpuMs, g_gpuMsMax, g_raysNow, cfg.giRays, cfg.budgetMs, g_budgetDown, g_budgetUp);
+        g_ftSum = 0; g_ftN = 0; g_ftWorst = 0; g_ftSlow = 0; g_gpuMsMax = 0;
+    }
+}
+
 static void fx_render_inner(IDXGISwapChain *sc)
 {
     if (cfg.mode == 0 || fx.failed) return;
@@ -1491,6 +1559,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     if (FAILED(IDXGISwapChain_GetBuffer(sc, 0, &IID_ID3D10Texture2D, (void **)&bb))) return;
     g_inFx = TRUE;
     ID3D10StateBlock_Capture(fx.sb);
+    gq_begin();
     ID3D10Device_CopyResource(fx.dev, (ID3D10Resource *)fx.scene, (ID3D10Resource *)bb);
     ID3D10Texture2D_Release(bb);
 
@@ -1498,6 +1567,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     float dt = fx.qpf.QuadPart ? (float)((double)(now.QuadPart - fx.lastT.QuadPart) / (double)fx.qpf.QuadPart) : 0.016f;
     fx.lastT = now;
+    frame_stats(dt);
     float *p;
     if (SUCCEEDED(ID3D10Buffer_Map(fx.cb, D3D10_MAP_WRITE_DISCARD, 0, (void **)&p))) {
         float hw = (float)(fx.w / 2), hh = (float)(fx.h / 2);
@@ -1513,7 +1583,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)cfg.debug,
                         cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt,
                         dt, cfg.night, cfg.chroma, (float)live,
-                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, (float)cfg.giRays,
+                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, g_raysNow,
                         cam.axis[0][0], cam.axis[0][1], cam.axis[0][2], cam.campos[0],
                         cam.axis[1][0], cam.axis[1][1], cam.axis[1][2], cam.campos[1],
                         cam.axis[2][0], cam.axis[2][1], cam.axis[2][2], cam.campos[2],
@@ -1579,6 +1649,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
         } else run_pass(PS_FINAL, 1, &fx.bbRTV, fx.w, fx.h, 5, f5);
     }
     ID3D10ShaderResourceView *nul[8] = {0}; ID3D10Device_PSSetShaderResources(fx.dev, 0, 8, nul);
+    gq_end();
     ID3D10StateBlock_Apply(fx.sb);
     capture_frame(sc, 1);
     g_inFx = FALSE;
@@ -1817,7 +1888,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.30 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.31 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

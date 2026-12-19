@@ -92,6 +92,18 @@ float3 InvTM(float3 c)
     return c < FOX_A ? c : sh;
 }
 
+// Inverse of the selected tone mapper, used to recover HDR from the game's 8-bit image. It must undo the same curve
+// the final pass applies: with the hue-preserving mapper the inverse works on luminance and scales every channel
+// equally. (v4.31: the per-channel inverse blew a vivid colour's strongest channel up on its own, and the
+// luminance-based forward curve then rolled it toward white - orange suits turned pink, sunsets went white.)
+float3 InvToneMap(float3 c)
+{
+    if (g_link.w < 0.5) return InvTM(c);
+    c = clamp(c, 0.0, 0.999);
+    float L = Luma(c);
+    return c * (InvTM(L.xxx).x / max(L, 1e-5));
+}
+
 float ViewZFromDepth(float d)
 {
     float far = g_cam.w;
@@ -135,7 +147,7 @@ float3 MultiBounceAO(float ao, float3 albedo)
     float3 a = 2.0404 * albedo - 0.3324, b = -4.7951 * albedo + 0.6417, c = 2.7552 * albedo + 0.6903;
     return max(ao, ((ao * a + b) * ao + c) * ao);
 }
-float4 DBG(float3 c) { return float4(InvTM(ToLinear(saturate(c))), 1); }   // debug views survive the final tone map unchanged
+float4 DBG(float3 c) { return float4(InvToneMap(ToLinear(saturate(c))), 1); }   // debug views survive the final tone map unchanged
 float EffectFade(float z) { return 1.0 - smoothstep(0.12 * g_cam.w, 0.2 * g_cam.w, z); }
 
 struct MRT2 { float4 t0 : SV_Target0; float4 t1 : SV_Target1; };
@@ -162,11 +174,11 @@ void PS_Prepare_body(float4 vpos, float2 uv, out float4 oND, out float4 oRad)
     float3 n = normalize(cross(dy, dx)); if (dot(n, c) > 0.0) n = -n;
     oND = float4(n, c.z);
     float3 lin = ToLinear(t1.SampleLevel(sLinear, uv, 0).rgb);
-    float3 hdr = lerp(lin, InvTM(lin), 0.6) + t2.SampleLevel(sPoint, uv, 0).rgb * EstimateAlbedo(lin) * 0.25 * g_gi.x;
+    float3 hdr = lerp(lin, InvToneMap(lin), 0.6) + t2.SampleLevel(sPoint, uv, 0).rgb * EstimateAlbedo(lin) * 0.25 * g_gi.x;
     // v4.22 emissive sources: lamps, fires, neon and lit windows are the brightest pixels on screen. Their recovered
     // HDR energy is fed into the bounce at full strength, so every light source lights the surfaces its rays reach.
     float le = Luma(lin);
-    if (!IsSky(c.z)) hdr += InvTM(lin) * smoothstep(0.82, 0.98, le) * g_fx4.x;
+    if (!IsSky(c.z)) hdr += InvToneMap(lin) * smoothstep(0.82, 0.98, le) * g_fx4.x;
     oRad = float4(IsSky(c.z) ? hdr * 0.5 : hdr, 1.0);
 }
 
@@ -332,7 +344,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
     if (!IsSky(z) && (g_fx2.x > 0.5 || g_fx2.y > 0.5))
     {
         float fade = EffectFade(z);
-        float3 lin = ToLinear(c), hdr = InvTM(lin), albedo = EstimateAlbedo(lin);
+        float3 lin = ToLinear(c), hdr = InvToneMap(lin), albedo = EstimateAlbedo(lin);
         float l = Luma(lin);
         float aoS = 1.0;                                      // visibility for specular occlusion (v4.22)
         if (g_fx2.x > 0.5)
@@ -394,7 +406,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         }
         return float4(hdr, 1);
     }
-    return float4(InvTM(ToLinear(c)), 1);
+    return float4(InvToneMap(ToLinear(c)), 1);
 }
 
 // ================================================================ 7. physically based camera / eye (v3)
