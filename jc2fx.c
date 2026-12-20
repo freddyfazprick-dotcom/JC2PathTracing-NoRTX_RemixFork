@@ -41,7 +41,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows; int gtao, captureKeep;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, sunLat, sunDecl; int gtao, captureKeep, timeSun;
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
 
@@ -103,6 +103,9 @@ static void load_config(void)
     cfg.targetFps = ini_float(ini, "TargetFPS", "60");
     cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
     cfg.farShadows = ini_float(ini, "FarShadows", "1.0");
+    cfg.timeSun = GetPrivateProfileIntA("JC2FX", "TimeOfDaySun", 1, ini);
+    cfg.sunLat = ini_float(ini, "SunLatitude", "4.0");
+    cfg.sunDecl = ini_float(ini, "SunDeclination", "0.0");
     cfg.captureKeep = GetPrivateProfileIntA("JC2FX", "CaptureKeep", 3, ini); if (cfg.captureKeep < 1) cfg.captureKeep = 1;
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
@@ -704,6 +707,12 @@ static void h_PSSetCB_impl(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *
 static void STDMETHODCALLTYPE h_PSSetCB(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b) { if (t_inB) { o_PSSetCB(dev, start, n, b); return; } h_PSSetCB_impl(dev, start, n, b, o_PSSetCB); }
 static void STDMETHODCALLTYPE h_PSSetCB_B(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b) { t_inB++; h_PSSetCB_impl(dev, start, n, b, (PFN_SetCB)g_o[S_PSCB_B]); t_inB--; }
 
+/* v4.37 game state from JC2Mod (jc2mod/src/mods/gamestate.rs Jc2State: append-only, versioned) */
+typedef struct { unsigned version, flags; float timeOfDay, timeSpeed; int day, month, hoursPerDay; float skyPhase, skyDir[3]; unsigned reads; } JC2State;
+typedef unsigned (*PFN_GetState)(JC2State *, unsigned);
+static PFN_GetState g_getState;
+static JC2State g_gs;
+
 /* camera state shared with the shaders */
 static struct {
     BOOL valid, prevValid, sunValid, sunFromCB; int tries;
@@ -875,6 +884,68 @@ static void sun_by_behaviour(void)
     }
     UNLOCK();
 }
+/* v4.37 the sun from the game's own clock. JC2Mod reads CWorldTime (time of day) and the sky render block (the
+   horizontal direction the sky dome is turned to). Elevation: the standard solar position for latitude SunLatitude
+   (Panau ~ Malaysia, 4 N) and declination SunDeclination at that hour. Heading: the sky's direction - either it follows
+   the sun ("tracking", the sky's sun-side glow) or it is the fixed east axis the sun rises along; which one is decided
+   by watching it while game time passes. An engine sun found in the game's buffers wins when it agrees (< 25 deg). */
+static struct { int mode; float t0, head0; unsigned long long logF; float lastDiff; int engine; } g_ts;   /* mode 0 = undecided (fixed axis), 1 = fixed, 2 = tracking */
+static void game_sun_update(void)
+{
+    if (!g_getState || !cfg.timeSun) return;
+    JC2State st; memset(&st, 0, sizeof st);
+    if (g_getState(&st, sizeof st) < 24 || !(st.flags & 1)) { g_gs.flags = 0; return; }
+    g_gs = st;
+    const float D = 0.0174533f, PI2 = 6.2831853f;
+    float hpd = st.hoursPerDay > 0 ? (float)st.hoursPerDay : 24.0f;
+    float H = (st.timeOfDay / hpd - 0.5f) * PI2;                      /* hour angle, 0 at noon */
+    float lat = cfg.sunLat * D, dec = cfg.sunDecl * D;
+    float up = sinf(lat) * sinf(dec) + cosf(lat) * cosf(dec) * cosf(H);
+    float east = -cosf(dec) * sinf(H);
+    float north = cosf(lat) * sinf(dec) - sinf(lat) * cosf(dec) * cosf(H);
+    /* horizontal frame from the sky; without it +x = east, +z = north */
+    float ex = 1, ez = 0;
+    if ((st.flags & 2) && st.skyDir[0] * st.skyDir[0] + st.skyDir[2] * st.skyDir[2] > 0.01f) {
+        float l = sqrtf(st.skyDir[0] * st.skyDir[0] + st.skyDir[2] * st.skyDir[2]);
+        ex = st.skyDir[0] / l; ez = st.skyDir[2] / l;
+        float head = atan2f(ez, ex) / D;
+        if (g_ts.mode == 0 && g_ts.t0 == 0) { g_ts.t0 = st.timeOfDay + 0.001f; g_ts.head0 = head; }
+        else if (g_ts.mode == 0) {
+            float dt = fabsf(st.timeOfDay - (g_ts.t0 - 0.001f)), dh = fabsf(head - g_ts.head0);
+            if (dh > 180) dh = 360 - dh;
+            if (dt > 0.75f && dt < hpd - 0.75f) {
+                g_ts.mode = dh > 8.0f ? 2 : 1;
+                logf_("game link: the sky direction %s while the game clock moved %.1f h (heading changed %.1f deg) - using it as the %s",
+                      g_ts.mode == 2 ? "FOLLOWS the sun" : "stays fixed", dt, dh, g_ts.mode == 2 ? "sun's heading" : "sunrise (east) axis");
+            }
+        }
+    }
+    float s[3];
+    if (g_ts.mode == 2) {                                            /* tracking: sky heading = sun heading */
+        float c = sqrtf(1.0f - (up > 1 ? 1 : up * up));
+        s[0] = ex * c; s[1] = up; s[2] = ez * c;
+    } else {                                                         /* fixed axis: sky = east, north = 90 deg left of it */
+        float nx = -ez, nz = ex;
+        s[0] = ex * east + nx * north; s[1] = up; s[2] = ez * east + nz * north;
+    }
+    float l = sqrtf(s[0]*s[0] + s[1]*s[1] + s[2]*s[2]); if (l < 1e-4f) return;
+    for (int i = 0; i < 3; i++) s[i] /= l;
+    /* compare with the engine's own vector where it came from (cam.sun may hold ours from the last frame) */
+    const float *ev = cam.sunFromCB ? cam.sun : g_scPick >= 0 ? g_sc[g_scPick].v : g_sunShadow.found ? g_sunShadow.dir : NULL;
+    if (ev && cam.sunValid) {
+        g_ts.lastDiff = ang_deg(s, ev);
+        if (cam.sunFromCB || g_ts.lastDiff < 25.0f) {                 /* the engine's own vector */
+            g_ts.engine = 1;
+            if (!cam.sunFromCB) { for (int i = 0; i < 3; i++) cam.sun[i] = ev[i]; sun_colour_from_elevation(ev[1], cam.sunCol); }
+            return;
+        }
+    }
+    g_ts.engine = 0;
+    for (int i = 0; i < 3; i++) cam.sun[i] = s[i];
+    sun_colour_from_elevation(s[1], cam.sunCol);
+    cam.sunValid = TRUE;
+}
+
 static void try_sun_shadow(void)
 {
     if (g_sunShadow.frame == g_frameNo) return;
@@ -1813,6 +1884,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     float dt = fx.qpf.QuadPart ? (float)((double)(now.QuadPart - fx.lastT.QuadPart) / (double)fx.qpf.QuadPart) : 0.016f;
     fx.lastT = now;
+    game_sun_update();
     frame_stats(dt);
     float *p;
     if (SUCCEEDED(ID3D10Buffer_Map(fx.cb, D3D10_MAP_WRITE_DISCARD, 0, (void **)&p))) {
@@ -1910,6 +1982,15 @@ static void fx_render_inner(IDXGISwapChain *sc)
         if (!cam.sunValid)
             logf_("engine link: sun search - %ld draws into the shadow map tried, %ld without the per-object constants, %ld not an object transform, %ld not an orthographic light",
                   g_sunTry, g_sunNoCB, g_sunNotAffine, g_sunNotOrtho);
+        if (g_getState && (g_gs.flags & 1)) {
+            float h = floorf(g_gs.timeOfDay);
+            logf_("game link (JC2Mod): time %02d:%02d, speed %.2f, sky %s; sun from %s: elevation %.1f deg%s",
+                  (int)h, (int)((g_gs.timeOfDay - h) * 60), g_gs.timeSpeed,
+                  (g_gs.flags & 2) ? (g_ts.mode == 2 ? "heading = sun" : g_ts.mode == 1 ? "fixed east axis" : "watching") : "not read",
+                  g_ts.engine ? "the engine (agrees with the clock)" : "the game clock", asinf(cam.sun[1] > 1 ? 1 : cam.sun[1] < -1 ? -1 : cam.sun[1]) * 57.2958f,
+                  g_ts.lastDiff > 0 ? "" : "");
+            if (g_ts.lastDiff > 0) logf_("game link: engine sun vs clock sun: %.1f deg apart", g_ts.lastDiff);
+        } else logf_("game link: %s", g_getState ? "JC2Mod game state not readable yet" : "no JC2Mod 0.7+ (sun from the game clock off)");
         logf_("hook methods: %d redirected in the function itself, %d through the table only", g_nHot, g_nTable);
         if (!cam.sunValid && cam.valid) {                         /* v4.20: show what the sun search sees */
             int shown = 0; LOCK();
@@ -2064,6 +2145,7 @@ static void load_jc2mod(void)
        place before the game checks for CUDA); older JC2Mod builds start themselves on a thread */
     void (*start)(void) = (void (*)(void))(void *)GetProcAddress(m, "jc2mod_start");
     if (start) start();
+    g_getState = (PFN_GetState)(void *)GetProcAddress(m, "jc2mod_get_state");   /* v4.37: JC2Mod 0.7+ game state */
     logf_("JC2Mod.dll loaded%s (see JC2Mod.log)", start ? " and started" : "");
 }
 
@@ -2139,7 +2221,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.36 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.37 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
