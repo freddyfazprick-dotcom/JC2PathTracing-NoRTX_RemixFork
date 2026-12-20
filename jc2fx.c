@@ -393,6 +393,7 @@ static size_t readable_from(const void *p, size_t want)
     return have < want ? have : want;
 }
 static volatile LONG g_texGuardHits;
+static volatile LONG g_texSize[5];   /* v4.38: compressed game textures created: 4096+, 2048, 1024, 512, smaller */
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
 {
     D3D10_SUBRESOURCE_DATA fixed[64]; void *tmp[64]; int ntmp = 0;
@@ -424,6 +425,10 @@ static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TE
     UNLOCK();
     for (int i = 0; i < ntmp; i++) free(tmp[i]);
     if (SUCCEEDED(hr) && out && *out && g_ndepth == before) forget_texture(*out);
+    if (SUCCEEDED(hr) && d && init && bb && d->ArraySize == 1) {   /* v4.38: game textures by size - do the HD ones load? */
+        UINT m = d->Width > d->Height ? d->Width : d->Height;
+        InterlockedIncrement(&g_texSize[m >= 4096 ? 0 : m >= 2048 ? 1 : m >= 1024 ? 2 : m >= 512 ? 3 : 4]);
+    }
     return hr;
 }
 
@@ -712,6 +717,7 @@ typedef struct { unsigned version, flags; float timeOfDay, timeSpeed; int day, m
 typedef unsigned (*PFN_GetState)(JC2State *, unsigned);
 static PFN_GetState g_getState;
 static JC2State g_gs;
+static struct { int mode; float lastDiff; int engine; } g_ts;   /* mode 3 = the game's sky vector, else the clock model */
 
 /* camera state shared with the shaders */
 static struct {
@@ -828,7 +834,7 @@ static SunCand g_sc[32]; static int g_scPick = -1;
 static float ang_deg(const float *a, const float *b) { float d = a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; d = d > 1 ? 1 : d < -1 ? -1 : d; return acosf(d) * 57.2958f; }
 static void sun_by_behaviour(void)
 {
-    if (cam.sunFromCB || !g_cbs || (g_frameNo & 7)) return;
+    if (cam.sunFromCB || !g_cbs || (g_frameNo & 7) || g_ts.mode == 3) return;   /* v4.38: not while the game's sky vector is read */
     if (g_scPick >= 0) {                                          /* follow the chosen slot */
         SunCand *c = &g_sc[g_scPick]; CBShadow *g = cb_find(c->buf, FALSE);
         if (g && c->slot * 4 + 3 <= (int)(g->size / 4)) {
@@ -889,7 +895,6 @@ static void sun_by_behaviour(void)
    (Panau ~ Malaysia, 4 N) and declination SunDeclination at that hour. Heading: the sky's direction - either it follows
    the sun ("tracking", the sky's sun-side glow) or it is the fixed east axis the sun rises along; which one is decided
    by watching it while game time passes. An engine sun found in the game's buffers wins when it agrees (< 25 deg). */
-static struct { int mode; float t0, head0; unsigned long long logF; float lastDiff; int engine; } g_ts;   /* mode 0 = undecided (fixed axis), 1 = fixed, 2 = tracking */
 static void game_sun_update(void)
 {
     if (!g_getState || !cfg.timeSun) return;
@@ -903,29 +908,23 @@ static void game_sun_update(void)
     float up = sinf(lat) * sinf(dec) + cosf(lat) * cosf(dec) * cosf(H);
     float east = -cosf(dec) * sinf(H);
     float north = cosf(lat) * sinf(dec) - sinf(lat) * cosf(dec) * cosf(H);
-    /* horizontal frame from the sky; without it +x = east, +z = north */
-    float ex = 1, ez = 0;
-    if ((st.flags & 2) && st.skyDir[0] * st.skyDir[0] + st.skyDir[2] * st.skyDir[2] > 0.01f) {
-        float l = sqrtf(st.skyDir[0] * st.skyDir[0] + st.skyDir[2] * st.skyDir[2]);
-        ex = st.skyDir[0] / l; ez = st.skyDir[2] / l;
-        float head = atan2f(ez, ex) / D;
-        if (g_ts.mode == 0 && g_ts.t0 == 0) { g_ts.t0 = st.timeOfDay + 0.001f; g_ts.head0 = head; }
-        else if (g_ts.mode == 0) {
-            float dt = fabsf(st.timeOfDay - (g_ts.t0 - 0.001f)), dh = fabsf(head - g_ts.head0);
-            if (dh > 180) dh = 360 - dh;
-            if (dt > 0.75f && dt < hpd - 0.75f) {
-                g_ts.mode = dh > 8.0f ? 2 : 1;
-                logf_("game link: the sky direction %s while the game clock moved %.1f h (heading changed %.1f deg) - using it as the %s",
-                      g_ts.mode == 2 ? "FOLLOWS the sun" : "stays fixed", dt, dh, g_ts.mode == 2 ? "sun's heading" : "sunrise (east) axis");
-            }
+    /* v4.38: the sky render block's vector IS the game's sun: a unit vector that turns with the clock (logged in-game:
+       08:53 -> (-0.72,-0.51,-0.46), 10:40 -> (-0.34,-0.67,-0.66)), pointing the way the light travels. Its negation is
+       the direction toward the sun - the engine's own, exact, every frame. Below the horizon it is night (moon). */
+    if (st.flags & 2) {
+        float l2 = st.skyDir[0] * st.skyDir[0] + st.skyDir[1] * st.skyDir[1] + st.skyDir[2] * st.skyDir[2];
+        if (l2 > 0.81f && l2 < 1.21f) {
+            float l = sqrtf(l2);
+            for (int i = 0; i < 3; i++) cam.sun[i] = -st.skyDir[i] / l;
+            if (!cam.sunFromCB) sun_colour_from_elevation(cam.sun[1], cam.sunCol);   /* the game's own colour if found */
+            cam.sunValid = TRUE; g_ts.mode = 3; g_ts.engine = 1; g_scPick = -1;
+            return;
         }
     }
+    if (g_ts.mode == 3) g_ts.mode = 0;
+    float ex = 1, ez = 0;                                            /* no sky: +x = east, +z = north */
     float s[3];
-    if (g_ts.mode == 2) {                                            /* tracking: sky heading = sun heading */
-        float c = sqrtf(1.0f - (up > 1 ? 1 : up * up));
-        s[0] = ex * c; s[1] = up; s[2] = ez * c;
-    } else {                                                         /* fixed axis: sky = east, north = 90 deg left of it */
-        float nx = -ez, nz = ex;
+    {   float nx = -ez, nz = ex;                                     /* north = 90 deg left of east */
         s[0] = ex * east + nx * north; s[1] = up; s[2] = ez * east + nz * north;
     }
     float l = sqrtf(s[0]*s[0] + s[1]*s[1] + s[2]*s[2]); if (l < 1e-4f) return;
@@ -1983,13 +1982,11 @@ static void fx_render_inner(IDXGISwapChain *sc)
             logf_("engine link: sun search - %ld draws into the shadow map tried, %ld without the per-object constants, %ld not an object transform, %ld not an orthographic light",
                   g_sunTry, g_sunNoCB, g_sunNotAffine, g_sunNotOrtho);
         if (g_getState && (g_gs.flags & 1)) {
-            float h = floorf(g_gs.timeOfDay);
-            logf_("game link (JC2Mod): time %02d:%02d, speed %.2f, sky %s; sun from %s: elevation %.1f deg%s",
+            float h = floorf(g_gs.timeOfDay), el = asinf(cam.sun[1] > 1 ? 1 : cam.sun[1] < -1 ? -1 : cam.sun[1]) * 57.2958f;
+            logf_("game link (JC2Mod): time %02d:%02d, speed %.2f; sun from %s: elevation %.1f deg, heading %.1f deg%s",
                   (int)h, (int)((g_gs.timeOfDay - h) * 60), g_gs.timeSpeed,
-                  (g_gs.flags & 2) ? (g_ts.mode == 2 ? "heading = sun" : g_ts.mode == 1 ? "fixed east axis" : "watching") : "not read",
-                  g_ts.engine ? "the engine (agrees with the clock)" : "the game clock", asinf(cam.sun[1] > 1 ? 1 : cam.sun[1] < -1 ? -1 : cam.sun[1]) * 57.2958f,
-                  g_ts.lastDiff > 0 ? "" : "");
-            if (g_ts.lastDiff > 0) logf_("game link: engine sun vs clock sun: %.1f deg apart", g_ts.lastDiff);
+                  g_ts.mode == 3 ? "the game's own sky vector (exact)" : "the game clock (sky not readable)",
+                  el, atan2f(cam.sun[2], cam.sun[0]) * 57.2958f, el < 0 ? " - night" : "");
         } else logf_("game link: %s", g_getState ? "JC2Mod game state not readable yet" : "no JC2Mod 0.7+ (sun from the game clock off)");
         logf_("hook methods: %d redirected in the function itself, %d through the table only", g_nHot, g_nTable);
         if (!cam.sunValid && cam.valid) {                         /* v4.20: show what the sun search sees */
@@ -2034,7 +2031,9 @@ static void fx_render_inner(IDXGISwapChain *sc)
                 logf_("shader log: the game created %ld pixel shaders since JC2FX hooked the device; Engine Remaster v10 shaders among them: "
                       "parallax %ld, generated normals %ld, GGX %ld%s", g_psCreated, g_psPom, g_psBump, g_psGgx,
                       g_psCreated == 0 ? " (no shader creation seen yet - if this stays 0, the game created them before the hook)" :
-                      (g_psPom + g_psBump + g_psGgx) == 0 ? " -> the game is NOT running Engine Remaster v10 (wrong or old DX10_Shaders_F.shader_bundle?)" : "");
+                      (g_psPom + g_psBump + g_psGgx) == 0 ? " -> the game is NOT running the Engine Remaster shaders (see RemasterCheck in JC2Mod.log for which DX10_Shaders_F.shader_bundle is in the game folder)" : "");
+                logf_("textures: the game created compressed textures of 4096+ px: %ld, 2048: %ld, 1024: %ld, 512: %ld, smaller: %ld"
+                      " (the remaster's HD textures are 2048; vanilla is mostly 512-1024)", g_texSize[0], g_texSize[1], g_texSize[2], g_texSize[3], g_texSize[4]);
                 logf_("shader log: draws per frame with a parallax shader %.0f, generated-normal shader %.0f, GGX shader %.0f",
                       fr ? (double)pd / fr : 0.0, fr ? (double)bd / fr : 0.0, fr ? (double)gd / fr : 0.0);
                 LONG tot = g_fmtBC1 + g_fmtBC3 + g_fmtOther + g_fmtNone;
@@ -2187,6 +2186,15 @@ static void laa_selfheal(void)
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)dos + dos->e_lfanew);
     if (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) { logf_("4 GB patch: present"); return; }
+    /* v4.38: Steam now checks the exe at every launch and replaces a patched one (re-stamped, new fingerprint each time),
+       so patching the file on disk no longer sticks. JC2Launch.exe sets the bit for each run and undoes it afterwards. */
+    {   char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%s\\JC2FX.ini", g_dir);
+        if (!GetPrivateProfileIntA("JC2FX", "LAASelfHeal", 0, ini)) {
+            logf_("4 GB patch: NOT active this run (2 GB address space). Use JC2Launch.exe: Steam > Just Cause 2 > Properties > Launch Options:"
+                  " \"%.*sJC2Launch.exe\" %%command%% /msaa=0 /filmgrain=0", (int)(base - exe), exe);
+            return;
+        }
+    }
     FILE *f = fopen(exe, "rb"); if (!f) { logf_("4 GB patch: missing, and the exe could not be read"); return; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
     unsigned char *b = n > 4096 ? malloc((size_t)n) : NULL;
@@ -2221,7 +2229,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.37 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.38 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
