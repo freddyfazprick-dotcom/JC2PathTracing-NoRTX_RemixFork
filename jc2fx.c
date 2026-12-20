@@ -2185,7 +2185,26 @@ static void laa_selfheal(void)
     if (_stricmp(base, "JustCause2.exe") != 0) return;
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)GetModuleHandleA(NULL);
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((char *)dos + dos->e_lfanew);
-    if (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) { logf_("4 GB patch: present"); return; }
+    if (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) {
+        logf_("4 GB patch: present");
+        /* v4.41: present although Steam started us (not JC2Launch): the bit was left in Steam's exe by a run that was cut
+           short. Steam's copy protection then checks the exe slowly (90-100 s before the game starts). Clear it once
+           this game exits, so the next start is clean and fast and the automatic 4 GB restart takes over again. */
+        if (!GetEnvironmentVariableA("JC2_RELAUNCHED", NULL, 0)) {
+            char lp[MAX_PATH]; snprintf(lp, sizeof lp, "%s\\JC2Launch.exe", g_dir);
+            if (GetFileAttributesA(lp) != INVALID_FILE_ATTRIBUTES) {
+                static wchar_t cmd[MAX_PATH + 64]; wchar_t wl[MAX_PATH];
+                MultiByteToWideChar(CP_ACP, 0, lp, -1, wl, MAX_PATH);
+                _snwprintf(cmd, MAX_PATH + 63, L"\"%ls\" --unpatch-after %lu", wl, GetCurrentProcessId());
+                STARTUPINFOW si; PROCESS_INFORMATION pi; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+                if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                    logf_("4 GB patch: Steam's exe was left patched by an earlier run - it is set back when the game exits (makes the next start fast)");
+                }
+            }
+        }
+        return;
+    }
     /* v4.38: Steam now checks the exe at every launch and replaces a patched one (re-stamped, new fingerprint each time),
        so patching the file on disk no longer sticks. JC2Launch.exe sets the bit for each run and undoes it afterwards. */
     {   char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%s\\JC2FX.ini", g_dir);
@@ -2252,7 +2271,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.40 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.41 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
