@@ -94,3 +94,15 @@ adaptation).
 
 Delete `dxgi.dll`. If the game crashes, set `Mode=0` and send `JC2FX.log`. If the game folder is not writable,
 the log is in `Documents\JC2FX.log`.
+
+## v4.43 - path tracing and frame pacing
+- **Reprojected light history**: GI, AO, bent normals and reflections are reprojected through the real camera (engine
+  link) before blending, so up to 32 frames of rays survive camera motion instead of resetting on every move.
+- **Low-discrepancy sampling**: interleaved gradient noise with decorrelated offsets and the R3 sequence replaces white
+  noise; the denoiser converges instead of fighting grain.
+- **Game lights, path traced**: JC2Mod 1.0 gives the game's own light list; the 32 most important lights for the view
+  light the scene in the half-res GI pass (windowed inverse square, Lambert) with one importance-sampled shadow ray per
+  pixel per frame through the depth buffer. The result feeds the next frame's radiance, so it bounces too.
+- **Budget**: GI rays never drop below 2 for the frame rate, and only drop when JC2FX is a measured quarter of the frame.
+- **Frame pacing** (`FrameCap`): even presentation intervals (high-resolution timer + spin); auto picks an even divisor
+  of the refresh rate. SensorNoise now defaults to 0.

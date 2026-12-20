@@ -42,6 +42,7 @@ static struct {
     int depthFallback;
     float lutStrength, grain, lensCA;
     int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, sunLat, sunDecl; int gtao, captureKeep, timeSun;
+    float gameLights, frameCap; int lightShadows;   /* v4.43 */
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
 
@@ -76,7 +77,7 @@ static void load_config(void)
     cfg.reflStrength = ini_float(ini, "ReflStrength", "0.15");
     cfg.nearPlane = ini_float(ini, "DepthNear", "0.25");
     cfg.fov = ini_float(ini, "FOV", "60");
-    cfg.temporalMax = ini_float(ini, "TemporalMax", "16");
+    cfg.temporalMax = ini_float(ini, "TemporalMax", "32");
     cfg.visibility = ini_float(ini, "VisibilityKm", "60");
     cfg.aerial = ini_float(ini, "AerialPerspective", "0.0");
     cfg.glare = ini_float(ini, "EyeGlare", "0.5");
@@ -87,7 +88,7 @@ static void load_config(void)
     cfg.shafts = ini_float(ini, "SunShafts", "0.35");
     cfg.depthFallback = GetPrivateProfileIntA("JC2FX", "DepthAtPresent", 1, ini);
     cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
-    cfg.grain = ini_float(ini, "SensorNoise", "0.25");
+    cfg.grain = ini_float(ini, "SensorNoise", "0");               /* v4.43: off by default - it read as grain in dark scenes */
     cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
     cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 0, ini);
     cfg.hueTM = GetPrivateProfileIntA("JC2FX", "StableColour", 1, ini);
@@ -110,6 +111,9 @@ static void load_config(void)
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
+    cfg.gameLights = ini_float(ini, "GameLights", "1.0");          /* v4.43: light from the game's own lights (needs JC2Mod) */
+    cfg.lightShadows = GetPrivateProfileIntA("JC2FX", "GameLightShadows", 1, ini);
+    cfg.frameCap = ini_float(ini, "FrameCap", "-1");               /* v4.43: -1 auto (even frame pacing), 0 off, N = fps */
     cfg.vulkan = GetPrivateProfileIntA("JC2FX", "Vulkan", 1, ini);
     if (!cfg.depth) cfg.gi = cfg.refl = 0;
     logf_("config: Mode=%d GI=%d Reflections=%d Depth=%d Sharpen=%.2f Vignette=%.2f GIStrength=%.2f AOStrength=%.2f "
@@ -719,6 +723,11 @@ static PFN_GetState g_getState;
 /* v4.42: JC2Mod 1.0 - its plugins get a call every frame, and its safe mode turns JC2FX's effects off */
 typedef void (*PFN_OnFrame)(float);
 static PFN_OnFrame g_onFrame;
+typedef struct { float pos[3], range, color[3], intensity; unsigned kind, index; float atten[2]; } JC2Light;   /* = JC2Mod Jc2Light */
+typedef unsigned (*PFN_GetLights)(JC2Light *, unsigned);
+static PFN_GetLights g_getLights;
+static JC2Light g_lightsAll[1024];
+static unsigned g_lightsSeen, g_lightsUsed;
 static BOOL g_safeMode;
 static JC2State g_gs;
 static struct { int mode; float lastDiff; int engine; } g_ts;   /* mode 3 = the game's sky vector, else the clock model */
@@ -1352,7 +1361,7 @@ static BOOL fx_init(IDXGISwapChain *sc)
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sPoint);
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sLinear);
     D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = 336; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+    bd.ByteWidth = 336 + 16 + 32 * 32; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
     D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
     D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
     D3D10_BLEND_DESC bld; memset(&bld, 0, sizeof bld); for (int i = 0; i < 8; i++) bld.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
@@ -1731,6 +1740,8 @@ static void fx_render(IDXGISwapChain *sc)
 #define GQ_N 6
 static struct { ID3D10Query *dis, *a, *b; int state; } g_gq[GQ_N];
 static int g_gqi, g_gqOk = -1;
+static int g_refresh; static float g_autoCap, g_workFps;   /* v4.43 frame pacing (see frame_pace) */
+static void frame_pace_decide(void);
 static float g_gpuMs = -1.0f, g_gpuMsMax, g_raysNow = 4.0f;
 static double g_ftSum, g_ftWorst, g_winSum; static unsigned g_ftN, g_ftSlow, g_winN, g_budgetDown, g_budgetUp;
 static unsigned long long g_holdUntil, g_holdFrames = 600;
@@ -1797,11 +1808,11 @@ static void budget_decide(void)
     double avg = g_winSum / g_winN, target = cfg.targetFps > 1.0f ? 1.0 / cfg.targetFps : 0.0;
     g_winSum = 0; g_winN = 0;
     BOOL slow = target > 0 && avg > target * 1.08;                       /* 8 % margin: vsync jitter is not "slow" */
-    BOOL fxMatters = g_gpuMs < 0 || g_gpuMs > avg * 1000.0 * 0.10;        /* JC2FX is at least a tenth of the frame */
+    BOOL fxMatters = g_gpuMs > avg * 1000.0 * 0.25;                       /* v4.43: JC2FX is at least a quarter of the frame (measured) */
     BOOL overCap = cfg.budgetMs > 0 && g_gpuMs > cfg.budgetMs;
     if (g_checkGain) {                                                    /* judge the last step down */
         g_checkGain = FALSE;
-        if (!overCap && avg > g_downAvg * 0.97) {                         /* < 3 % faster: JC2FX was not the limit */
+        if (!overCap && avg > g_downAvg * 0.95) {                         /* < 5 % faster: JC2FX was not the limit */
             g_raysNow += 1.0f; g_noGain++;                                /* give the quality back and wait */
             g_holdUntil = fx.frames + g_holdFrames;
             if (g_holdFrames < 7200) g_holdFrames *= 2;
@@ -1809,7 +1820,7 @@ static void budget_decide(void)
         }
     }
     if ((slow && fxMatters && fx.frames >= g_holdUntil) || overCap) {
-        if (g_raysNow > 1.0f) {
+        if (g_raysNow > 2.0f || (overCap && g_raysNow > 1.0f)) {         /* v4.43: never below 2 rays for the frame rate (1 ray = grain) */
             g_raysNow -= 1.0f; g_budgetDown++;
             g_downAvg = avg; g_checkGain = !overCap;
             g_holdUntil = fx.frames + g_holdFrames;
@@ -1826,11 +1837,49 @@ static void frame_stats(float dt)
     g_ftSum += dt; g_ftN++; if (dt > g_ftWorst) g_ftWorst = dt; if (dt > 1.0 / 30.0) g_ftSlow++;
     g_winSum += dt; g_winN++;
     if (fx.frames % 30 == 0) budget_decide();
+    if (fx.frames % 600 == 0) frame_pace_decide();
     if (DIAG_FRAME(fx.frames) && g_ftN) {
         logf_("performance: %.1f fps average, slowest frame %.1f ms, %u frames slower than 30 fps (of %u); JC2FX GPU time %.2f ms (peak %.2f), GI rays now %.0f of %d (target %.0f fps: %u steps down, %u up, %u undone - the game itself was the limit)",
               g_ftN / g_ftSum, g_ftWorst * 1000.0, g_ftSlow, g_ftN, g_gpuMs, g_gpuMsMax, g_raysNow, cfg.giRays, cfg.targetFps, g_budgetDown, g_budgetUp, g_noGain);
+        logf_("path tracing: %u game lights seen, %u lighting the view (GameLights %.2f, shadow rays %s); pacing %s %.0f fps (work %.1f fps)",
+              g_lightsSeen, g_lightsUsed, cfg.gameLights, cfg.lightShadows ? "on" : "off",
+              (cfg.frameCap < 0 ? g_autoCap : cfg.frameCap) > 0 ? "steady" : "off", cfg.frameCap < 0 ? g_autoCap : cfg.frameCap, g_workFps);
         g_ftSum = 0; g_ftN = 0; g_ftWorst = 0; g_ftSlow = 0; g_gpuMsMax = 0;
     }
+}
+
+/* v4.43: pick the 32 game lights that matter most for this frame (brightness x reach / distance^2, within reach of
+   what is on screen) and give them to the GI pass in view space. */
+static int select_lights(float out[64][4])
+{
+    g_lightsSeen = g_lightsUsed = 0;
+    if (!g_getLights || cfg.gameLights <= 0.0f || !cam.valid) return 0;
+    unsigned n = g_getLights(g_lightsAll, 1024); g_lightsSeen = n;
+    float score[32]; int idx[32], k = 0;
+    for (unsigned i = 0; i < n; i++) {
+        JC2Light *L = &g_lightsAll[i];
+        float r = L->range; if (!(r > 1.0f)) r = 12.0f; if (r > 60.0f) r = 60.0f;
+        float lum = 0.2126f * L->color[0] + 0.7152f * L->color[1] + 0.0722f * L->color[2];
+        if (!(lum > 0.01f) || lum > 1000.0f) continue;
+        float d[3] = { L->pos[0] - cam.campos[0], L->pos[1] - cam.campos[1], L->pos[2] - cam.campos[2] };
+        float vz = d[0] * cam.axis[2][0] + d[1] * cam.axis[2][1] + d[2] * cam.axis[2][2];
+        float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (vz < -r || dist - r > 150.0f) continue;               /* behind the camera, or too far to light anything near */
+        float sc = lum * r * r / (dist * dist + 1.0f);
+        if (k < 32) { score[k] = sc; idx[k] = (int)i; k++; continue; }
+        int lo = 0; for (int j = 1; j < 32; j++) if (score[j] < score[lo]) lo = j;
+        if (sc > score[lo]) { score[lo] = sc; idx[lo] = (int)i; }
+    }
+    for (int j = 0; j < k; j++) {
+        JC2Light *L = &g_lightsAll[idx[j]];
+        float r = L->range; if (!(r > 1.0f)) r = 12.0f; if (r > 60.0f) r = 60.0f;
+        float d[3] = { L->pos[0] - cam.campos[0], L->pos[1] - cam.campos[1], L->pos[2] - cam.campos[2] };
+        for (int a = 0; a < 3; a++) out[j][a] = d[0] * cam.axis[a][0] + d[1] * cam.axis[a][1] + d[2] * cam.axis[a][2];
+        out[j][3] = r;
+        out[32 + j][0] = L->color[0]; out[32 + j][1] = L->color[1]; out[32 + j][2] = L->color[2]; out[32 + j][3] = 0;
+    }
+    g_lightsUsed = (unsigned)k;
+    return k;
 }
 
 static void fx_render_inner(IDXGISwapChain *sc)
@@ -1917,7 +1966,15 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, (float)cfg.hueTM,
                         fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN,
                         cfg.emissiveGI, cfg.specOcc, (float)cfg.gtao, cfg.farShadows };
-        memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
+        memcpy(p, v, sizeof v);
+        {   /* v4.43: reprojection for GI/reflections (not tied to TemporalAA), game lights */
+            static float lights[64][4];
+            int nl = live ? select_lights(lights) : 0;
+            float lt[4] = { (float)(cl && cam.prevValid && live), (float)nl, cfg.gameLights / (cfg.giStrength > 0.01f ? cfg.giStrength : 0.01f), (float)cfg.lightShadows };
+            memcpy(p + 84, lt, sizeof lt);
+            memcpy(p + 88, lights, sizeof lights);
+        }
+        ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
     capture_frame(sc, 0);
     set_common_state();
@@ -2061,6 +2118,63 @@ static void fx_render_inner(IDXGISwapChain *sc)
 }
 
 /* ================================================================== swap chain + factory hooks */
+/* v4.43 frame pacing (Fox Engine style: a steady cadence beats a higher but uneven one). Uneven frame times on a
+   fixed-refresh screen show some frames twice (judder). The pacer presents every frame at an even interval: a
+   high-resolution waitable timer sleeps most of the wait, a short spin hits the exact time. FrameCap=-1 (auto) picks
+   the highest rate that divides the refresh rate evenly (e.g. 48 on 144 Hz, 40 on 120 Hz, 60 on 60 Hz when the game
+   holds it) and is at least 40 fps; it judges from the time the frame took to make (before the wait), so a cap can rise
+   again when the scene gets lighter. A fixed FrameCap=N always holds N. */
+static void frame_pace(UINT sync)
+{
+    static LARGE_INTEGER freq, last; static HANDLE timer; static BOOL init;
+    if (!init) {
+        init = TRUE; QueryPerformanceFrequency(&freq);
+        timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */, 0x1F0003 /* TIMER_ALL_ACCESS */);
+        if (!timer) timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+        DEVMODEA dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+        if (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm)) g_refresh = (int)dm.dmDisplayFrequency;
+        logf_("frame pacing: display %d Hz, game presents with vsync %s; FrameCap %s", g_refresh, sync ? "ON" : "off",
+              cfg.frameCap < 0 ? "auto (even divisor of the refresh rate, >= 40 fps)" : cfg.frameCap > 0 ? "fixed" : "off");
+    }
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (last.QuadPart) {                                   /* how fast frames are made, without our wait */
+        double work = (double)(now.QuadPart - last.QuadPart) / (double)freq.QuadPart;
+        if (work > 0 && work < 0.5) g_workFps = g_workFps > 0 ? g_workFps * 0.98f + (float)(1.0 / work) * 0.02f : (float)(1.0 / work);
+    }
+    float cap = cfg.frameCap < 0 ? g_autoCap : cfg.frameCap;
+    if (cap >= 10.0f) {
+        static LARGE_INTEGER target;
+        LONGLONG interval = (LONGLONG)((double)freq.QuadPart / cap);
+        if (!target.QuadPart || now.QuadPart - target.QuadPart > interval * 2) target = now;   /* after a hitch: start over */
+        else target.QuadPart += interval;
+        LONGLONG wait = target.QuadPart - now.QuadPart;
+        if (wait > 0) {
+            double ms = (double)wait * 1000.0 / (double)freq.QuadPart;
+            if (ms > 2.0 && timer) {
+                LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((ms - 1.5) * 10000.0);
+                if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(timer, 100);
+            }
+            do { YieldProcessor(); QueryPerformanceCounter(&now); } while (now.QuadPart < target.QuadPart);
+        } else target = now;                               /* late: do not build up a debt of short frames */
+    }
+    QueryPerformanceCounter(&last);
+}
+static void frame_pace_decide(void)                        /* auto cap, every diagnostic window */
+{
+    if (cfg.frameCap >= 0 || g_refresh < 40 || g_workFps <= 0) return;
+    float best = 0;
+    for (int k = 1; k <= 6; k++) {
+        float c = (float)g_refresh / (float)k;
+        if (c < 40.0f) break;
+        float need = c * (best == 0 && g_autoCap == c ? 1.0f : 1.06f);   /* 6 % headroom to raise, keep the current one */
+        if (g_workFps >= need) { best = c; break; }
+    }
+    if (best >= (float)g_refresh - 0.5f) best = 0;          /* the game holds the refresh rate: vsync paces it already */
+    if (best != g_autoCap) logf_("frame pacing: frames take %.1f fps of work; cap %s", g_workFps, best > 0 ? "set" : "off");
+    if (best > 0 && best != g_autoCap) logf_("frame pacing: steady %.0f fps (%d Hz / %d)", best, g_refresh, (int)(g_refresh / best + 0.5f));
+    g_autoCap = best;
+}
+
 typedef HRESULT (STDMETHODCALLTYPE *PFN_Present)(IDXGISwapChain *, UINT, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_Resize)(IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSC)(IDXGIFactory *, IUnknown *, DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
@@ -2091,6 +2205,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT f
         g_onFrame(dt);
     }
     fx.frames++; g_frameNo++; cam.tries = 0;
+    frame_pace(sync);
     return o_Present(sc, sync, flags);
 }
 
@@ -2159,10 +2274,11 @@ static void load_jc2mod(void)
     if (start) start();
     g_getState = (PFN_GetState)(void *)GetProcAddress(m, "jc2mod_get_state");   /* v4.37: JC2Mod 0.7+ game state */
     g_onFrame = (PFN_OnFrame)(void *)GetProcAddress(m, "jc2mod_on_frame");      /* v4.42: JC2Mod 1.0 plugins */
+    g_getLights = (PFN_GetLights)(void *)GetProcAddress(m, "jc2mod_get_lights");  /* v4.43: game lights for GI */
     {
         unsigned (*safe)(void) = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_safe_mode");
         g_safeMode = safe && safe();
-        if (g_safeMode) { g_getState = NULL; logf_("JC2Mod is in SAFE MODE: JC2FX effects off this session"); }
+        if (g_safeMode) { g_getState = NULL; g_getLights = NULL; logf_("JC2Mod is in SAFE MODE: JC2FX effects off this session"); }
     }
     logf_("JC2Mod.dll loaded%s (see JC2Mod.log)", start ? " and started" : "");
 }
@@ -2290,7 +2406,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.42 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.43 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

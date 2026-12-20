@@ -20,6 +20,9 @@ cbuffer P : register(b0)
     float4 g_link;                // x = temporal reprojection valid, y = contact shadow strength, z = temporal AA on
     float4 g_fox;                 // camera stage: x = LUT strength, y = sensor noise, z = lateral chromatic aberration, w = LUT size
     float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength; v4.32: z = GTAO on; v4.36: w = far shadows
+    float4 g_lt;                  // v4.43: x = camera reprojection valid, y = game light count, z = game light strength / GI strength, w = light shadow rays on
+    float4 g_lpos[32];            // v4.43: the game's own lights (JC2Mod): view-space position, w = radius (m)
+    float4 g_lcol[32];            //        linear colour
 };
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
@@ -118,12 +121,15 @@ float3 UVToView(float2 uv, float z) { float2 n = uv * 2.0 - 1.0; n.y = -n.y; ret
 float2 ViewToUV(float3 p) { float2 n = p.xy / (p.z * TanHalf()); return float2(n.x, -n.y) * 0.5 + 0.5; }
 
 float Hash(uint x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return float(x & 0x00FFFFFFU) / 16777216.0; }
+// v4.43: spatio-temporal low-discrepancy samples (interleaved gradient noise, Jimenez 2014, three decorrelated offsets,
+// stepped by the golden ratio each frame, plus the R3 sequence per ray). Neighbouring pixels and frames cover the
+// hemisphere evenly, so the temporal pass and the denoiser converge to a clean image instead of fighting white noise.
+float IGN(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 float3 Rand3(float2 vpos, uint i)
 {
-    uint f = uint(g_fx.x) % 1024u;
-    float ign = frac(52.9829189 * frac(dot(vpos + 5.588238 * float(f % 64u), float2(0.06711056, 0.00583715))));
-    uint seed = uint(vpos.x) * 1973u + uint(vpos.y) * 9277u + f * 26699u + i * 92821u;
-    return frac(float3(Hash(seed), ign, Hash(seed ^ 0x68bc21ebU)) + float3(0.7548776662, 0.5698402910, 0.4142135624) * float(i + 1u));
+    float f = float(uint(g_fx.x) % 64u) * 5.588238;
+    float3 r = float3(IGN(vpos + f), IGN(vpos.yx + float2(37.0, 11.0) + f), IGN(vpos + float2(71.0, 3.0) + f * 1.6180339));
+    return frac(r + float3(0.8191725134, 0.6710436067, 0.5497004779) * float(i + 1u));
 }
 void Basis(float3 n, out float3 t, out float3 b)
 {
@@ -275,6 +281,43 @@ float GTAO(float2 uv, float3 p, float3 n, float2 rnd, out float3 bent)
     return saturate(vis / float(SLICES));
 }
 
+// ---------------------------------------------------------------- v4.43: direct light from every game light (JC2Mod's light list)
+// Every light in reach adds its light (windowed inverse-square falloff, Lambert). Shadows are path traced: one shadow ray
+// per pixel per frame goes to a light picked in proportion to its contribution (light importance sampling), through the
+// depth buffer; the temporal pass and the denoiser average the rays of many frames and pixels. The result goes into the
+// bounce term, so it is also fed back into the next frame's radiance and bounces on.
+float3 GameLights(float3 p, float3 n, float3 origin, float2 vpos)
+{
+    int nl = int(g_lt.y + 0.5);
+    if (nl <= 0) return 0;
+    float3 sum = 0; float total = 0;
+    [loop] for (int i = 0; i < nl; i++)
+    {
+        float3 d = g_lpos[i].xyz - p; float d2 = dot(d, d), r2 = g_lpos[i].w * g_lpos[i].w;
+        if (d2 >= r2) continue;
+        float ndl = saturate(dot(n, d * rsqrt(max(d2, 1e-6))));
+        float win = saturate(1.0 - (d2 / r2) * (d2 / r2));
+        float3 c = g_lcol[i].rgb * ndl * win * win / (d2 + 1.0);
+        sum += c; total += Luma(c);
+    }
+    if (total <= 1e-5 || g_lt.w < 0.5) return sum;
+    float pick = Rand3(vpos, 13u).x * total, acc = 0; int j = 0;
+    [loop] for (int k = 0; k < nl; k++)
+    {
+        float3 d = g_lpos[k].xyz - p; float d2 = dot(d, d), r2 = g_lpos[k].w * g_lpos[k].w;
+        if (d2 >= r2) continue;
+        float ndl = saturate(dot(n, d * rsqrt(max(d2, 1e-6))));
+        float win = saturate(1.0 - (d2 / r2) * (d2 / r2));
+        acc += Luma(g_lcol[k].rgb * ndl * win * win / (d2 + 1.0));
+        j = k;
+        if (acc >= pick) break;
+    }
+    float3 L = g_lpos[j].xyz - origin; float dist = length(L);
+    float2 huv; float ht;
+    bool blocked = dist > 0.3 && March(origin, L / dist, dist - 0.25, 10, Rand3(vpos, 14u).y, g_gi.w, false, huv, ht);
+    return blocked ? 0 : sum;
+}
+
 // ---------------------------------------------------------------- 2. GI + AO trace: t0 = ND, t1 = radiance (mips)
 void PS_TraceGI_body(float4 vpos, float2 uv, out float4 oGI, out float4 oBent)
 {
@@ -300,7 +343,10 @@ void PS_TraceGI_body(float4 vpos, float2 uv, out float4 oGI, out float4 oBent)
     vis /= float(nr);
     float3 bent = n;
     if (g_fx4.z > 0.5) vis = GTAO(uv, p, n, Rand3(vpos.xy, 9u).xy, bent);   // v4.32: exact cosine-weighted AO + bent normal
-    oGI = float4(gi / float(nr), vis);
+    gi /= float(nr);
+    gi = lerp(Luma(gi).xxx, gi, 0.45);                  // screen-space bounce is view dependent: keep its colour subtle (was in the composite)
+    gi += GameLights(p, n, origin, vpos.xy) * g_lt.z;   // v4.43: the game's lights at full colour
+    oGI = float4(gi, vis);
     oBent = float4(bent, 1);
 }
 
@@ -339,15 +385,25 @@ void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, 
     m1 /= 9.0; m2 /= 9.0; r1 /= 9.0; r2 /= 9.0;
     float4 sg = sqrt(max(m2 - m1 * m1, 0.0)), sgr = sqrt(max(r2 - r1 * r1, 0.0));
     float l = Luma(TM(t6.SampleLevel(sPoint, uv, 0).rgb));
-    float4 prev = t5.SampleLevel(sPoint, uv, 0);
-    float conf = exp(-abs(z - prev.x) / max(z, 1e-3) * 40.0) * exp(-abs(l - prev.y) * 8.0);
+    // v4.43: reproject - find where this surface was on screen last frame with the real camera (engine link), so the
+    // history follows the world instead of the screen and survives camera motion (it used to be thrown away on every move)
+    float2 puv = uv; float expZ = z;
+    if (g_lt.x > 0.5)
+    {
+        float3 wp = ViewToWorld(UVToView(uv, z));
+        float4 clip = wp.x * g_pvp0 + wp.y * g_pvp1 + wp.z * g_pvp2 + g_pvp3;
+        if (clip.w > 0.0) { puv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5; expZ = clip.w; }
+    }
+    bool inside = all(puv > g_half.zw) && all(puv < 1.0 - g_half.zw);
+    float4 prev = t5.SampleLevel(sPoint, puv, 0);
+    float conf = inside ? exp(-abs(expZ - prev.x) / max(expZ, 1e-3) * 30.0) * exp(-abs(l - prev.y) * 4.0) : 0.0;
     float len = clamp(prev.z * conf + 1.0, 1.0, g_fx2.z);
     if (g_fx.x < 2.0) len = 1.0;
     float a = 1.0 / len;
-    oGI = lerp(clamp(t3.SampleLevel(sPoint, uv, 0), m1 - sg * 2.5, m1 + sg * 2.5), cur, a);
-    oRefl = lerp(clamp(t4.SampleLevel(sPoint, uv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
+    oGI = lerp(clamp(t3.SampleLevel(sLinear, puv, 0), m1 - sg * 2.5, m1 + sg * 2.5), cur, a);
+    oRefl = lerp(clamp(t4.SampleLevel(sLinear, puv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
     oMeta = float4(z, l, len, 0);
-    float4 hb = t9.SampleLevel(sPoint, uv, 0);
+    float4 hb = t9.SampleLevel(sLinear, puv, 0);
     oBent = dot(hb.xyz, hb.xyz) > 0.25 ? float4(lerp(hb.xyz, curB.xyz, a), 1) : curB;   // no history yet: take this frame
 }
 
@@ -429,7 +485,6 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         if (g_fx2.x > 0.5)
         {
             float4 gi = Upsample(t1, uv, z);
-            gi.rgb = lerp(Luma(gi.rgb).xxx, gi.rgb, 0.45);      // screen-space bounce is view dependent: keep its colour subtle
             if (dbg == 3) return DBG(ToGamma(TM(gi.rgb * g_gi.x)));
             if (dbg == 4) return DBG(pow(saturate(gi.a), g_fx4.z > 0.5 ? 1.0 : 1.6).xxx);
             if (dbg == 11) return DBG(Upsample(t5, uv, z).xyz * 0.5 + 0.5);
