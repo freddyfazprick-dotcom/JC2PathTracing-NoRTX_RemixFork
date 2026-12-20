@@ -2190,8 +2190,31 @@ static void laa_selfheal(void)
        so patching the file on disk no longer sticks. JC2Launch.exe sets the bit for each run and undoes it afterwards. */
     {   char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%s\\JC2FX.ini", g_dir);
         if (!GetPrivateProfileIntA("JC2FX", "LAASelfHeal", 0, ini)) {
-            logf_("4 GB patch: NOT active this run (2 GB address space). Use JC2Launch.exe: Steam > Just Cause 2 > Properties > Launch Options:"
-                  " \"%.*sJC2Launch.exe\" %%command%% /msaa=0 /filmgrain=0", (int)(base - exe), exe);
+            /* v4.39 automatic 4 GB: restart the game through JC2Launch, which sets the 4 GB bit only while it runs and
+               restores Steam's exe afterwards. This runs while the exe is still being loaded - before any game code. */
+            char lp[MAX_PATH], fp[MAX_PATH];
+            snprintf(lp, sizeof lp, "%s\\JC2Launch.exe", g_dir); snprintf(fp, sizeof fp, "%s\\JC2Launch_failed.txt", g_dir);
+            const char *why = NULL;
+            if (!GetPrivateProfileIntA("JC2FX", "Auto4GB", 1, ini)) why = "Auto4GB=0 in JC2FX.ini";
+            else if (GetEnvironmentVariableA("JC2_RELAUNCHED", NULL, 0)) why = "this is already the restarted game and the bit is still off";
+            else if (GetFileAttributesA(fp) != INVALID_FILE_ATTRIBUTES) why = "the game refused a 4 GB restart before (delete JC2Launch_failed.txt to retry)";
+            else if (GetFileAttributesA(lp) == INVALID_FILE_ATTRIBUTES) why = "JC2Launch.exe is not in the game folder";
+            if (!why) {
+                static wchar_t cmd[32768]; wchar_t wl[MAX_PATH];
+                MultiByteToWideChar(CP_ACP, 0, lp, -1, wl, MAX_PATH);
+                _snwprintf(cmd, 32767, L"\"%ls\" --relaunch %lu %ls", wl, GetCurrentProcessId(), GetCommandLineW());
+                SetEnvironmentVariableA("JC2_RELAUNCHED", "1");
+                STARTUPINFOW si; PROCESS_INFORMATION pi; ZeroMemory(&si, sizeof si); si.cb = sizeof si;
+                if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+                    logf_("4 GB patch: not in Steam's exe - restarting the game through JC2Launch with 4 GB (this instance closes now)");
+                    if (g_log) fflush(g_log);
+                    TerminateProcess(GetCurrentProcess(), 0);
+                }
+                SetEnvironmentVariableA("JC2_RELAUNCHED", NULL);
+                why = "JC2Launch.exe could not be started";
+            }
+            logf_("4 GB patch: NOT active this run (2 GB address space) - %s", why);
             return;
         }
     }
@@ -2229,7 +2252,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.38 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.39 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
