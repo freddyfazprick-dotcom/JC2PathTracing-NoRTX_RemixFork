@@ -471,13 +471,21 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
             float NoV = saturate(dot(-v, nn)), F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
             // glossiness from the surface itself: fine texture detail (grass, gravel, rough concrete) = rough, reflects
             // almost nothing; smooth surfaces (wet asphalt, water, paint, glass) = glossy
-            float lc = Luma(c), var = 0;
+            // v4.35: detail is measured at two scales (1.5 and 4 px), and against a brightness floor of 0.2 instead of 0.1:
+            // dark dirt and asphalt hide their roughness in low contrast and were read as glossy (glittering ground)
+            float lc = Luma(c), var = 0, var2 = 0;
             [unroll] for (int k = 0; k < 4; k++)
             {
-                float2 o = float2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0)) * px * 1.5;
-                float d = Luma(t0.SampleLevel(sPoint, uv + o, 0).rgb) - lc; var += d * d;
+                float2 dir = float2(k == 0 ? 1 : (k == 1 ? -1 : 0), k == 2 ? 1 : (k == 3 ? -1 : 0)) * px;
+                float d = Luma(t0.SampleLevel(sPoint, uv + dir * 1.5, 0).rgb) - lc; var += d * d;
+                float d2 = Luma(t0.SampleLevel(sPoint, uv + dir * 4.0, 0).rgb) - lc; var2 += d2 * d2;
             }
-            float gloss = 1.0 - smoothstep(0.0004, 0.004, var / 4.0 / max(lc * lc, 0.01));
+            float norm = max(lc * lc, 0.04);
+            float gloss = (1.0 - smoothstep(0.0004, 0.004, var / 4.0 / norm)) * (1.0 - smoothstep(0.001, 0.01, var2 / 4.0 / norm));
+            gloss *= gloss;                                       // reflections fade in only on clearly smooth surfaces
+            // firefly limit: a reflection sample far brighter than the surface it lands on is noise, not a mirror image
+            float rfL = Luma(rf.rgb), lim = max(Luma(hdr), 0.05) * 4.0;
+            if (rfL > lim) rf.rgb *= lim / rfL;
             // specular occlusion (Lagarde & de Rousiers 2014): a reflection cannot be brighter than the share of the
             // surrounding hemisphere that is open, so creases, corners and the ground under objects stop mirroring
             float rough = 1.0 - gloss * 0.85;

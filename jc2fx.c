@@ -806,17 +806,19 @@ static void sun_colour_from_elevation(float sy, float *c)
     static const float tauR[3] = {0.040f, 0.097f, 0.236f}, tauA[3] = {0.085f, 0.110f, 0.145f};
     for (int i = 0; i < 3; i++) c[i] = 3.0f * expf(-(tauR[i] + tauA[i]) * m);
 }
+static volatile LONG g_sunTry, g_sunNoCB, g_sunNotAffine, g_sunNotOrtho;   /* v4.35 why the sun is not found */
 static void try_sun_shadow(void)
 {
     if (g_sunShadow.frame == g_frameNo) return;
+    InterlockedIncrement(&g_sunTry);
     CBShadow *e = cb_find(g_vsCB1, FALSE);
-    if (!e || e->size < 128) return;
+    if (!e || e->size < 128) { InterlockedIncrement(&g_sunNoCB); return; }
     const float *wvp = e->data, *w = e->data + 16;
-    if (fabsf(w[3]) > 1e-4f || fabsf(w[7]) > 1e-4f || fabsf(w[11]) > 1e-4f || fabsf(w[15] - 1.0f) > 1e-4f) return;
+    if (fabsf(w[3]) > 1e-4f || fabsf(w[7]) > 1e-4f || fabsf(w[11]) > 1e-4f || fabsf(w[15] - 1.0f) > 1e-4f) { InterlockedIncrement(&g_sunNotAffine); return; }
     float winv[16], vp[16];
-    if (!inv4(w, winv)) return;
+    if (!inv4(w, winv)) { InterlockedIncrement(&g_sunNotAffine); return; }
     mul4(winv, wvp, vp);
-    if (fabsf(vp[3]) + fabsf(vp[7]) + fabsf(vp[11]) > 1e-4f || fabsf(vp[15] - 1.0f) > 1e-3f) return;   /* orthographic */
+    if (fabsf(vp[3]) + fabsf(vp[7]) + fabsf(vp[11]) > 1e-4f || fabsf(vp[15] - 1.0f) > 1e-3f) { InterlockedIncrement(&g_sunNotOrtho); return; }   /* orthographic */
     float z[3] = {vp[2], vp[6], vp[10]}, l = sqrtf(z[0]*z[0] + z[1]*z[1] + z[2]*z[2]);
     if (l < 1e-9f) return;
     float d[3] = {-z[0] / l, -z[1] / l, -z[2] / l};
@@ -1837,6 +1839,9 @@ static void fx_render_inner(IDXGISwapChain *sc)
                   2.0f * atanf(cam.tanHalf) * 57.2958f, cam.aspect, cam.nearZ, cam.campos[0], cam.campos[1], cam.campos[2],
                   cam.sunValid ? "captured" : "not found", cam.sun[0], cam.sun[1], cam.sun[2], cam.sunCol[0], cam.sunCol[1], cam.sunCol[2]);
         else logf_("engine link: camera NOT captured (%s) - using FOV/DepthNear from the ini", cfg.camLink ? "no matching buffer seen" : "CameraLink=0");
+        if (!cam.sunValid)
+            logf_("engine link: sun search - %ld draws into the shadow map tried, %ld without the per-object constants, %ld not an object transform, %ld not an orthographic light",
+                  g_sunTry, g_sunNoCB, g_sunNotAffine, g_sunNotOrtho);
         logf_("hook methods: %d redirected in the function itself, %d through the table only", g_nHot, g_nTable);
         if (!cam.sunValid && cam.valid) {                         /* v4.20: show what the sun search sees */
             int shown = 0; LOCK();
@@ -2066,7 +2071,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.34 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.35 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
