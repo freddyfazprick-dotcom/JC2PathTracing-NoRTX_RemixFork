@@ -425,7 +425,7 @@ static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TE
     UNLOCK();
     for (int i = 0; i < ntmp; i++) free(tmp[i]);
     if (SUCCEEDED(hr) && out && *out && g_ndepth == before) forget_texture(*out);
-    if (SUCCEEDED(hr) && d && init && bb && d->ArraySize == 1) {   /* v4.38: game textures by size - do the HD ones load? */
+    if (SUCCEEDED(hr) && d && bb && d->ArraySize == 1 && !(d->BindFlags & D3D10_BIND_RENDER_TARGET)) {   /* v4.40: all compressed game textures, also ones filled after creation */
         UINT m = d->Width > d->Height ? d->Width : d->Height;
         InterlockedIncrement(&g_texSize[m >= 4096 ? 0 : m >= 2048 ? 1 : m >= 1024 ? 2 : m >= 512 ? 3 : 4]);
     }
@@ -2252,7 +2252,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.39 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.40 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
