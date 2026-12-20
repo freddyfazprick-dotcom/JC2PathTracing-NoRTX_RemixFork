@@ -19,7 +19,7 @@ cbuffer P : register(b0)
     float4 g_pvp0, g_pvp1, g_pvp2, g_pvp3;   // previous frame's view-projection (rows)
     float4 g_link;                // x = temporal reprojection valid, y = contact shadow strength, z = temporal AA on
     float4 g_fox;                 // camera stage: x = LUT strength, y = sensor noise, z = lateral chromatic aberration, w = LUT size
-    float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength; v4.32: z = GTAO on, w unused
+    float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength; v4.32: z = GTAO on; v4.36: w = far shadows
 };
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
@@ -461,6 +461,36 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                 if (dbg == 10) return DBG((1.0 - occ).xxx);
                 // only the direct-sun share of the pixel darkens (ambient and bounce stay)
                 hdr *= 1.0 - occ * g_link.y * saturate(ndl * 3.0) * (1.0 - smoothstep(40.0, 80.0, z)) * 0.65;
+            }
+        }
+        // v4.36 far shadows (screen-space, written for JC2FX): JC2's own sun shadows end after a few hundred metres, so
+        // distant hills, buildings and trees stop shading each other. Beyond 60 m, march from the pixel toward the sun
+        // through the depth buffer with steps that grow with distance (up to ~400 m long rays); any visible geometry in
+        // the way shades the sun's share of the pixel. Only what is on screen can cast these shadows, and they fade in
+        // where the game's shadows fade out, so near shadows are untouched.
+        if (g_sun.w > 0.5 && g_fx4.w > 0.0 && z > 60.0 && z < 1500.0)
+        {
+            float3 nn = t3.SampleLevel(sPoint, uv, 0).xyz;
+            float ndl = dot(nn, g_sun.xyz);
+            if (ndl > 0.0)
+            {
+                float3 p0 = UVToView(uv, z) + nn * (0.5 + z * 0.004);
+                float len = min(z * 0.3, 400.0), occ = 0;
+                float jit = Rand3(vpos.xy, 13u).x;
+                [loop] for (int k = 1; k <= 16; k++)
+                {
+                    float f = (k + jit) / 16.0;
+                    float3 q = p0 + g_sun.xyz * len * f * f;          // denser near the pixel, where shadows are sharpest
+                    float2 quv = ViewToUV(q);
+                    if (q.z <= g_cam.z || any(quv < 0.0) || any(quv > 1.0)) break;
+                    float sz = ViewZFromDepth(t4.SampleLevel(sPoint, quv, 0).r);
+                    float dz = q.z - sz;
+                    // in front of the ray, but not so far in front that it is a separate object behind which the ray passes
+                    if (dz > 0.5 + q.z * 0.004 && dz < 20.0 + q.z * 0.05) { occ = 1.0; break; }
+                }
+                float fadeIn = smoothstep(60.0, 160.0, z) * (1.0 - smoothstep(1000.0, 1500.0, z));
+                if (dbg == 13) return DBG((1.0 - occ * fadeIn).xxx);
+                hdr *= 1.0 - occ * fadeIn * g_fx4.w * saturate(ndl * 3.0) * 0.55;
             }
         }
         if (g_fx2.y > 0.5)

@@ -41,7 +41,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps; int gtao, captureKeep;
+    int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows; int gtao, captureKeep;
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
 
@@ -102,6 +102,7 @@ static void load_config(void)
     cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
     cfg.targetFps = ini_float(ini, "TargetFPS", "60");
     cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
+    cfg.farShadows = ini_float(ini, "FarShadows", "1.0");
     cfg.captureKeep = GetPrivateProfileIntA("JC2FX", "CaptureKeep", 3, ini); if (cfg.captureKeep < 1) cfg.captureKeep = 1;
     cfg.emissiveGI = ini_float(ini, "EmissiveGI", "1.0");
     cfg.specOcc = ini_float(ini, "SpecularOcclusion", "1.0");
@@ -581,6 +582,7 @@ static void shader_probe(ID3D10Device *dev)
 
 static void try_capture(void);
 static void try_sun_shadow(void);
+static void sun_by_behaviour(void);
 static void count_draw(void)
 {
     if (!g_inFx) thr_count();
@@ -773,6 +775,7 @@ static void try_capture(void)
     cam.tanHalf = 1.0f / p11; cam.aspect = p11 / p00; cam.nearZ = vp[14];
     memcpy(cam.vp, vp, sizeof vp);
     cam.valid = TRUE; cam.frame = g_frameNo + 1;
+    { static unsigned long long sbFrame = ~0ull; if (sbFrame != g_frameNo) { sbFrame = g_frameNo; sun_by_behaviour(); } }
     /* v4.18 sun: JC2's lit pixel shaders read cb0[3] = sun colour, cb0[4] = sun direction, cb0[5] = camera position.
        The buffer bound last on some thread is often not that one, so every shadowed constant buffer is searched (at most
        once per frame) for that exact layout: a unit direction followed by the camera position just captured above. */
@@ -807,6 +810,71 @@ static void sun_colour_from_elevation(float sy, float *c)
     for (int i = 0; i < 3; i++) c[i] = 3.0f * expf(-(tauR[i] + tauA[i]) * m);
 }
 static volatile LONG g_sunTry, g_sunNoCB, g_sunNotAffine, g_sunNotOrtho;   /* v4.35 why the sun is not found */
+/* v4.36 sun by behaviour. Under DXVK neither the expected lighting-buffer layout nor the shadow-pass constants were
+   found, but a frame-global buffer does carry the sun direction. It is recognised by what it does, not where it is:
+   a unit vector above the horizon (not a world axis) that never jumps between checks, drifts very slowly over 10 s
+   (0.005 - 5 degrees: static objects never drift, per-object buffers jump), while the camera moved or turned. */
+typedef struct { ID3D10Buffer *buf; int slot; float v[3], start[3], camPos[3], camFwd[3]; unsigned long long t0; int live; } SunCand;
+static SunCand g_sc[32]; static int g_scPick = -1;
+static float ang_deg(const float *a, const float *b) { float d = a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; d = d > 1 ? 1 : d < -1 ? -1 : d; return acosf(d) * 57.2958f; }
+static void sun_by_behaviour(void)
+{
+    if (cam.sunFromCB || !g_cbs || (g_frameNo & 7)) return;
+    if (g_scPick >= 0) {                                          /* follow the chosen slot */
+        SunCand *c = &g_sc[g_scPick]; CBShadow *g = cb_find(c->buf, FALSE);
+        if (g && c->slot * 4 + 3 <= (int)(g->size / 4)) {
+            const float *v = g->data + c->slot * 4; float l = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+            if (fabsf(l - 1.0f) < 0.02f && ang_deg(v, c->v) < 2.0f) {
+                for (int i = 0; i < 3; i++) { c->v[i] = v[i] / l; cam.sun[i] = c->v[i]; }
+                sun_colour_from_elevation(cam.sun[1], cam.sunCol); cam.sunValid = TRUE; return;
+            }
+        }
+        logf_("engine link: the sun's buffer changed - searching again"); g_scPick = -1; cam.sunValid = FALSE;
+        memset(g_sc, 0, sizeof g_sc);
+    }
+    float fwd[3] = { cam.axis[2][0], cam.axis[2][1], cam.axis[2][2] };
+    for (int k = 0; k < 32; k++) g_sc[k].live = g_sc[k].buf ? g_sc[k].live - 1 : 0;   /* unseen candidates age out */
+    LOCK();
+    for (unsigned i = 0; i < CB_SLOTS; i++) {
+        CBShadow *g = &g_cbs[i]; if (!g->buf || g->size < 32 || g->size > 512) continue;
+        for (int sl = 0; sl < 8 && sl * 4 + 3 <= (int)(g->size / 4); sl++) {
+            const float *v = g->data + sl * 4; float l = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+            if (!(fabsf(l - 1.0f) < 0.002f)) continue;
+            float u[3] = { v[0] / l, v[1] / l, v[2] / l };
+            if (u[1] < 0.02f || fabsf(u[0]) > 0.995f || fabsf(u[1]) > 0.995f || fabsf(u[2]) > 0.995f) continue;
+            BOOL camAxis = FALSE; for (int a = 0; a < 3; a++) if (fabsf(u[0]*cam.axis[a][0] + u[1]*cam.axis[a][1] + u[2]*cam.axis[a][2]) > 0.999f) camAxis = TRUE;
+            if (camAxis) continue;
+            int k = -1, freeK = -1, oldK = 0;
+            for (int j = 0; j < 32; j++) {
+                if (g_sc[j].buf == g->buf && g_sc[j].slot == sl) { k = j; break; }
+                if (!g_sc[j].buf && freeK < 0) freeK = j;
+                if (g_sc[j].live < g_sc[oldK].live) oldK = j;
+            }
+            if (k < 0) {
+                k = freeK >= 0 ? freeK : oldK; SunCand *c = &g_sc[k];
+                c->buf = g->buf; c->slot = sl; c->t0 = g_frameNo; c->live = 8;
+                memcpy(c->v, u, sizeof u); memcpy(c->start, u, sizeof u); memcpy(c->camPos, cam.campos, sizeof c->camPos); memcpy(c->camFwd, fwd, sizeof fwd);
+                continue;
+            }
+            SunCand *c = &g_sc[k]; c->live = 8;
+            if (ang_deg(u, c->v) > 0.5f) {                        /* jumped: not a slowly moving light, start over */
+                c->t0 = g_frameNo; memcpy(c->start, u, sizeof u); memcpy(c->camPos, cam.campos, sizeof c->camPos); memcpy(c->camFwd, fwd, sizeof fwd);
+            }
+            memcpy(c->v, u, sizeof u);
+            if (g_frameNo - c->t0 >= 600) {
+                float drift = ang_deg(c->start, u);
+                float dx = cam.campos[0] - c->camPos[0], dy = cam.campos[1] - c->camPos[1], dz = cam.campos[2] - c->camPos[2];
+                BOOL moved = dx*dx + dy*dy + dz*dz > 100.0f || ang_deg(fwd, c->camFwd) > 15.0f;
+                if (drift > 0.005f && drift < 5.0f && moved && g_scPick < 0) {
+                    g_scPick = k;
+                    logf_("engine link: sun found by behaviour (cb %u bytes, slot %d): direction %.3f %.3f %.3f, elevation %.1f deg, drifted %.3f deg in %llu frames",
+                          g->size, sl, u[0], u[1], u[2], asinf(u[1]) * 57.2958f, drift, g_frameNo - c->t0);
+                }
+            }
+        }
+    }
+    UNLOCK();
+}
 static void try_sun_shadow(void)
 {
     if (g_sunShadow.frame == g_frameNo) return;
@@ -1464,12 +1532,12 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
     static int idx; static BOOL armed, keyWas; static char stamp[32];
     if (stage == 0) {
         {   /* v4.33 F10 cycles the debug views in game: off -> AO -> bent normals -> reflection occlusion -> GI -> reflections -> off */
-            static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 3, 5 };
-            static const char *names[] = { "off (normal picture)", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "3 = light bounce (GI)", "5 = reflections" };
+            static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 13, 3, 5 };
+            static const char *names[] = { "off (normal picture)", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "13 = far shadows", "3 = light bounce (GI)", "5 = reflections" };
             BOOL f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
             if (f10 && !f10Was) {
-                int i = 0; for (int k = 0; k < 6; k++) if (views[k] == g_dbgView) i = k;
-                i = (i + 1) % 6; g_dbgView = views[i];
+                int i = 0; for (int k = 0; k < 7; k++) if (views[k] == g_dbgView) i = k;
+                i = (i + 1) % 7; g_dbgView = views[i];
                 logf_("debug view (F10): %s", names[i]);
             }
             f10Was = f10;
@@ -1773,7 +1841,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cam.prevVP[12], cam.prevVP[13], cam.prevVP[14], cam.prevVP[15],
                         (float)(cl && cam.prevValid && cfg.taa && live), cfg.contact, (float)cfg.taa, (float)cfg.hueTM,
                         fx.lutSRV ? cfg.lutStrength : 0.0f, cfg.grain, cfg.lensCA, (float)fx.lutN,
-                        cfg.emissiveGI, cfg.specOcc, (float)cfg.gtao, 0.0f };
+                        cfg.emissiveGI, cfg.specOcc, (float)cfg.gtao, cfg.farShadows };
         memcpy(p, v, sizeof v); ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
     capture_frame(sc, 0);
@@ -2071,7 +2139,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.35 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.36 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
