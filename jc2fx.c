@@ -716,6 +716,10 @@ static void STDMETHODCALLTYPE h_PSSetCB_B(ID3D10Device *dev, UINT start, UINT n,
 typedef struct { unsigned version, flags; float timeOfDay, timeSpeed; int day, month, hoursPerDay; float skyPhase, skyDir[3]; unsigned reads; } JC2State;
 typedef unsigned (*PFN_GetState)(JC2State *, unsigned);
 static PFN_GetState g_getState;
+/* v4.42: JC2Mod 1.0 - its plugins get a call every frame, and its safe mode turns JC2FX's effects off */
+typedef void (*PFN_OnFrame)(float);
+static PFN_OnFrame g_onFrame;
+static BOOL g_safeMode;
 static JC2State g_gs;
 static struct { int mode; float lastDiff; int engine; } g_ts;   /* mode 3 = the game's sky vector, else the clock model */
 
@@ -2077,7 +2081,15 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT f
         g_devVt = *(void ***)g_dev;
         hook_draw_methods(g_devVt, "device switched function table");
     }
-    fx_render(sc);
+    if (!g_safeMode) fx_render(sc);
+    else if (fx.frames == 0) logf_("JC2Mod SAFE MODE: JC2FX effects stay off this session (see JC2Mod.log)");
+    if (g_onFrame) {   /* v4.42: JC2Mod plugins, once per frame, with the real frame time */
+        static LARGE_INTEGER last; LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+        float dt = last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) / (double)f.QuadPart) : 0.0f;
+        last = now;
+        if (dt > 1.0f) dt = 1.0f;
+        g_onFrame(dt);
+    }
     fx.frames++; g_frameNo++; cam.tries = 0;
     return o_Present(sc, sync, flags);
 }
@@ -2092,7 +2104,8 @@ static HRESULT STDMETHODCALLTYPE h_Resize(IDXGISwapChain *sc, UINT n, UINT w, UI
 
 static HRESULT STDMETHODCALLTYPE h_CreateSC(IDXGIFactory *f, IUnknown *dev, DXGI_SWAP_CHAIN_DESC *d, IDXGISwapChain **sc)
 {
-    if (dev) {
+    if (dev && g_safeMode) logf_("SAFE MODE: the game's device is left unhooked (no shader, texture or draw changes)");
+    if (dev && !g_safeMode) {
         ID3D10Device *d10 = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface(dev, &IID_ID3D10Device, (void **)&d10)) && d10) { hook_device(d10); ID3D10Device_Release(d10); }
     }
@@ -2145,6 +2158,12 @@ static void load_jc2mod(void)
     void (*start)(void) = (void (*)(void))(void *)GetProcAddress(m, "jc2mod_start");
     if (start) start();
     g_getState = (PFN_GetState)(void *)GetProcAddress(m, "jc2mod_get_state");   /* v4.37: JC2Mod 0.7+ game state */
+    g_onFrame = (PFN_OnFrame)(void *)GetProcAddress(m, "jc2mod_on_frame");      /* v4.42: JC2Mod 1.0 plugins */
+    {
+        unsigned (*safe)(void) = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_safe_mode");
+        g_safeMode = safe && safe();
+        if (g_safeMode) { g_getState = NULL; logf_("JC2Mod is in SAFE MODE: JC2FX effects off this session"); }
+    }
     logf_("JC2Mod.dll loaded%s (see JC2Mod.log)", start ? " and started" : "");
 }
 
@@ -2271,7 +2290,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.41 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.42 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
