@@ -1,0 +1,701 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/algorithm/path_state.slangh"
+#include "rtx/utility/noise.slangh"
+#include "rtx/utility/color.slangh"
+#include "rtx/utility/packing.slangh"
+#include "rtx/utility/debug_view_helpers.slangh"
+#include "rtx/utility/gbuffer_helpers.slangh"
+#include "rtx/concept/ray/ray.slangh"
+#include "rtx/pass/instance_definitions.slangh"
+#include "rtx/concept/surface/surface.slangh"
+#include "rtx/concept/surface_material/surface_material.slangh"
+#include "rtx/concept/light/light.slangh"
+#include "rtx/algorithm/lighting.slangh"
+#include "rtx/algorithm/resolve.slangh"
+#include "rtx/algorithm/visibility.slangh"
+#include "rtx/algorithm/rtxcr/rtxcr_material.slangh"
+#include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
+#include "integrator.slangh"
+
+// From 'Predictable and Targeted Softening of the Shadow Terminator'.
+// Returns a [0,1] weight to smooth the shadow terminator on the diffuse lobe.
+//
+// Softens the abrupt shadow terminator by
+// 1) applying a general falloff on terminator angles
+// 2) the falloff is more drastic if a shading normal (normal maps) mismatches geometry normal,
+//    to eliminate the abrupt terminator caused by directions that are in a shading normal hemisphere,
+//    but are NOT valid in a geometry normal hemisphere. (see the red area in Figure 2 of the paper).
+// The paper suggests a heuristic to apply a falloff on a diffuse term
+// when the given ray direction approaches such a range.
+// NOTE: rayDirection points from the surface to a light / sample position.
+// NOTE: this is a separate technique from the shadow terminator offset, 
+//       as this function mostly solves a problem on surfaces with a normal map, as they perturb the shading normal.
+float softenShadowTerminator(const vec3 geometryNormal, const vec3 shadingNormal, const vec3 rayDirection)
+{
+  // Softening is applied up to this angle threshold (in radians). Default ~3 degrees.
+  const float softeningThresholdAngle = 0.05;
+  
+  // Apply more softening the larger the deviation of shading normal (normal map) from geometry normal.
+  // Note: if shading / geometry normals are the same, a constant softening is still applied, so the terminator is always smoother.
+  float softeningThreshold = lerp(
+    sin(softeningThresholdAngle + 0.1),
+    sin(softeningThresholdAngle),
+    saturate(dot(shadingNormal, geometryNormal))
+  );
+
+  // Shadowing factor: closer to 0 when the ray is at grazing angle from geometry normal (i.e. at terminator),
+  // and reaches 0 sooner if the shading normal deviates more from the geometry normal.
+  float shadowing = saturate(dot(geometryNormal, rayDirection) / softeningThreshold);
+
+  // Smoothstep function, for a gradual falloff
+  float G = shadowing * shadowing * (3.0 - 2.0 * shadowing);
+  return saturate(G);
+}
+
+void evalNEEPrimary(
+  vec3 throughput,
+  ivec2 pixelCoordinate,
+  uvec2 compactedCoordinate,
+  inout vec3 diffuseLobeRadiance,
+  inout vec3 specularLobeRadiance,
+  out float hitDistance, 
+  out bool hasOpaqueHit,
+  out float illuminance,
+  bool isValidLightSample,
+  LightSample lightSample,
+  float invSelectionPdf, 
+  uint8_t sampledTransportPortalIndex, 
+  GeometryFlags geometryFlags, 
+  Ray viewRay,
+  MinimalRayInteraction minimalRayInteraction,
+  MinimalSurfaceInteraction minimalSurfaceInteraction,
+  uint32_t packedGeometryTBN,
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
+  inout RNG randomState)
+{
+  // Setup and trace the visibility ray
+
+  uint8_t rayMask = OBJECT_MASK_OPAQUE | (geometryFlags.objectMask & OBJECT_MASK_ALL_DYNAMIC);
+  rayMask |= (cb.enableDirectTranslucentShadows) ? OBJECT_MASK_TRANSLUCENT : 0;
+  rayMask |= (cb.enableDirectAlphaBlendShadows) ? OBJECT_MASK_ALPHA_BLEND : 0;
+
+  const bool isThinOpaqueSubsurface = isThinOpaqueSubsurfaceMaterial(opaqueSurfaceMaterialInteraction);
+  const bool isDiffusionProfileSss = (cb.sssArgs.enableDiffusionProfile && isSubsurfaceDiffusionProfileMaterial(opaqueSurfaceMaterialInteraction));
+
+  // We can encounter a POM surface during resolving (as it's a shared function) but if direct lighting for POM
+  //  is disabled, we must also handle that user choice gracefully.
+  const bool pomOpaqueSurfaceEncountered = geometryFlags.pomOpaqueSurfaceEncountered && cb.pomEnableDirectLighting;
+
+  uint sharedSurfaceIndex = SURFACE_INDEX_INVALID;
+  if (pomOpaqueSurfaceEncountered || isDiffusionProfileSss)
+  {
+    sharedSurfaceIndex = uint(SharedSurfaceIndex[compactedCoordinate]);
+  }
+
+  // The diffusion profile is evaluated before the visibility trace so that the surface interaction
+  // is not kept live across the trace by this path.
+  SssDiffusionProfileResult sssDiffusionProfileResult = createEmptySssDiffusionProfileResult();
+  if (isDiffusionProfileSss)
+  {
+    MinimalSurfaceInteraction sssSurfaceInteraction = minimalSurfaceInteraction;
+    minimalSurfaceInteractionRestoreTangents(sssSurfaceInteraction, packedGeometryTBN);
+
+    sssDiffusionProfileResult = evalSssDiffusionProfile(
+      opaqueSurfaceMaterialInteraction, minimalRayInteraction, sssSurfaceInteraction,
+      rayMask, sampledTransportPortalIndex, geometryFlags, viewRay,
+      sharedSurfaceIndex, pixelCoordinate, ivec2(compactedCoordinate),
+      randomState);
+  }
+
+  const float lightSampleThroughput = isValidLightSample ? invSelectionPdf / lightSample.solidAnglePdf : 0.0f;
+
+  // The lobe weights are evaluated before the visibility trace so that the material and surface interactions
+  // are not kept live across it. They are zeroed after the trace if the light is occluded.
+  vec3 diffuseLobeWeight = vec3(0.0f, 0.0f, 0.0f);
+  vec3 specularLobeWeight = vec3(0.0f, 0.0f, 0.0f);
+  vec3 diffuseTransmissionLobeWeight = vec3(0.0f, 0.0f, 0.0f);
+
+  if (isValidLightSample)
+  {
+    const vec3 lightDirection = createVisibilityRay(
+      minimalSurfaceInteraction, lightSample.position,
+      minimalRayInteraction.coneRadius, viewRay.spreadAngle,
+      isThinOpaqueSubsurface, opaqueSurfaceMaterialInteraction.shadingNormal).direction;
+
+    SurfaceMaterialInteractionSplitWeight splitWeight =
+      opaqueSurfaceMaterialInteractionCalcProjectedWeight(opaqueSurfaceMaterialInteraction, minimalRayInteraction, lightDirection);
+
+    if (cb.shadowTerminatorArgs.soften)
+    {
+      // soften the abrupt edge between light and shadow, see function description
+      splitWeight.diffuseReflectionWeight *= softenShadowTerminator(
+        minimalSurfaceInteraction.geometryNormal,
+        opaqueSurfaceMaterialInteraction.shadingNormal,
+        lightDirection
+      );
+    }
+
+    // SSS is a generic version for diffuse, remove the diffuse lobe when SSS is enabled to avoid duplication.
+    diffuseLobeWeight = !isDiffusionProfileSss ? splitWeight.diffuseReflectionWeight : vec3(0.0f, 0.0f, 0.0f);
+    specularLobeWeight = splitWeight.specularReflectionWeight;
+    diffuseTransmissionLobeWeight = splitWeight.diffuseTransmissionWeight;
+  }
+
+  VisibilityResult visibility;
+  visibility.hasOpaqueHit = true;
+
+  // Note: Only the POM visibility evaluation inside the trace reads the texture coordinates and the tangent frame.
+  const bool needsPomVisibilityInputs = isValidLightSample && pomOpaqueSurfaceEncountered && cb.pomMode != DisplacementMode::Off;
+
+  float2 textureCoordinates = float2(0.0f, 0.0f);
+  float4 texcoordBounds = 0..xxxx;
+  if (needsPomVisibilityInputs)
+  {
+    textureCoordinates = SharedTextureCoord[compactedCoordinate];
+    if (cb.enableUvBoundsLooping)
+    {
+      texcoordBounds = SharedTextureCoordBounds[compactedCoordinate];
+    }
+  }
+
+  const bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays;
+
+  if (isValidLightSample)
+  {
+    MinimalSurfaceInteraction traceSurfaceInteraction = minimalSurfaceInteraction;
+
+    if (needsPomVisibilityInputs)
+    {
+      minimalSurfaceInteractionRestoreTangents(traceSurfaceInteraction, packedGeometryTBN);
+    }
+
+    visibility = traceVisibilityRay<visibilityModeEnablePom | visibilityModeAccurateHitDistance | visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials | visibilityModeLeanOpaqueHits>(
+      traceSurfaceInteraction,
+      lightSample.position, rayMask & ~uint8_t(lightSample.shadowExcludedRayMask),
+      sampledTransportPortalIndex, geometryFlags.portalSpace, pomOpaqueSurfaceEncountered,
+      minimalRayInteraction.coneRadius, viewRay.spreadAngle, 1.0, geometryFlags.isViewModel, false,
+      sharedSurfaceIndex, textureCoordinates,
+      isThinOpaqueSubsurface,
+      opaqueSurfaceMaterialInteraction.shadingNormal, true,
+      texcoordBounds,
+      allowThinOpaqueSecondaryRays);
+  }
+
+  const bool hasNonSssOpaqueHit = visibility.hasOpaqueHit;
+
+  if (isDiffusionProfileSss)
+  {
+    visibility.hasOpaqueHit = (hasNonSssOpaqueHit && sssDiffusionProfileResult.allSamplesHaveHit);
+  }
+
+  hitDistance = visibility.hitDistance;
+  hasOpaqueHit = visibility.hasOpaqueHit;
+  illuminance = 0;
+
+  if (visibility.hasOpaqueHit)
+  {
+    return;
+  }
+  
+  // Only the subsurface scattering contributes when the non-subsurface ray hit an opaque surface.
+  if (hasNonSssOpaqueHit)
+  {
+    diffuseLobeWeight = vec3(0.0f, 0.0f, 0.0f);
+    specularLobeWeight = vec3(0.0f, 0.0f, 0.0f);
+    diffuseTransmissionLobeWeight = vec3(0.0f, 0.0f, 0.0f);
+  }
+
+  // TODO: Handle Transmission Weight
+
+  // Accumulate Radiance
+
+  const vec3 commonLightThroughput = lightSampleThroughput * vec3(visibility.attenuation);
+  const vec3 diffuseLobeLightThroughput = vec3(diffuseLobeWeight) * commonLightThroughput;
+  const vec3 specularLobeLightThroughput = vec3(specularLobeWeight) * commonLightThroughput;
+  const vec3 diffuseTransmissionLobeLightThroughput = vec3(diffuseTransmissionLobeWeight) * commonLightThroughput;
+  // No need to multiply viz attenuation, it's has already been handled in the evalSssDiffusionProfile
+
+  const vec3 diffuseAttenuatedRadiance = lightSample.radiance * diffuseLobeLightThroughput;
+  const vec3 specularAttenuatedRadiance = lightSample.radiance * specularLobeLightThroughput;
+  const vec3 diffuseTransmissionAttenuatedRadiance = lightSample.radiance * diffuseTransmissionLobeLightThroughput;
+
+  // Accumulate SSS Radiance, we are not calculating the light throughput here because it's different for every SSS sample.
+  // So, we have already multiply the throughput in the sssDiffusionProfileResult.scatteringWeight
+  const vec3 subsurfaceScatteringAttenuatedRadiance = vec3(sssDiffusionProfileResult.scatteringWeight);
+
+  diffuseLobeRadiance += throughput * (diffuseAttenuatedRadiance + diffuseTransmissionAttenuatedRadiance + subsurfaceScatteringAttenuatedRadiance);
+  specularLobeRadiance += throughput * specularAttenuatedRadiance;
+
+  // Illuminance for RTXDI gradients: just light sample radiance and visibility over sampling PDF
+  illuminance = isValidLightSample ? calcBt709Luminance(commonLightThroughput * lightSample.radiance) : 0.0f;
+}
+
+void calculateRussianRouletteOnFirstBounce(
+  inout RNG randomState,
+  inout vec3 throughput,
+  inout float firstSampledSolidAnglePdf)
+{
+  if (!(cb.enableRussianRoulette && cb.pathMinBounces == 0) ||
+    // Unbiased NRC training paths don't use RR, but for sake of simplicity
+    // and not having to specialize direct pass we disable RR for all NRC training and query paths.
+    // Also NRC paths should be shorter and it results in better IQ if they end up in the cache 
+    // rather than being terminated at bounce 0
+      cb.enableNrc ||
+    // Same for SHaRC paths, they are not RR'd at bounce 0
+      cb.enableSharc)
+  {
+    return;
+  }
+
+  // Russian Roulette
+  // Note: This logic will conditionally terminate paths based on the effective throughput, allowing for
+  // paths which contribute little to the final image to be shorter while paths which are more important
+  // are allowed to be longer.
+
+  const float continueProbability = calculateBlueNoisePassProbability(
+    clamp(calcBt709Luminance(throughput),
+          cb.russianRoulette1stBounceMinContinueProbability,
+          cb.russianRoulette1stBounceMaxContinueProbability));
+  const float continueSample = getNextSampleBlueNoise(randomState);
+  
+  // Note: <= used to ensure path never continues if the probability is 0 (and to avoid NaNs in the
+  // throughput when the probability is divided into it).
+  const bool terminate = continueProbability <= continueSample;
+
+  if (terminate)
+  {
+    // Denote discarded paths with 0 throughput
+    throughput = 0;
+  }
+  else
+  {
+    // Note: Factor the probability of continuing the path into the throughput. This causes odd brightness
+    // in denoising when the continue probability is very low, but this math has been validated to be
+    // correct as far as I can tell.
+    throughput *= 1.0f / continueProbability;
+
+    // Multiply RR probability into the first sampled solid angle pdf as well so that RR probability carries
+    // over into calculateReSTIRGIRadianceFactor() in indirect pass
+    firstSampledSolidAnglePdf *= continueProbability;
+  }
+}
+
+// Samples an indirect ray at ray path's first bounce
+void sampleIndirectRayForFirstBounce(
+  u16vec2 pixelCoordinate,
+  Ray primaryRay,
+  float integrationSurfacePdf,
+  MinimalRayInteraction primaryMinimalRayInteraction, 
+  MinimalSurfaceInteraction primaryMinimalSurfaceInteraction,
+  PolymorphicSurfaceMaterialInteraction primaryPolymorphicSurfaceMaterialInteraction,
+  bool disableThinOpaque,
+  inout uint mediumMaterialIndex,
+  inout bool insideMedium,
+  out bool mediumChanged,
+  out Ray sampledRay,
+  out vec3 throughput,
+  out float perceptualRoughness,
+  out uint8_t firstRayPathSampledLobe,
+  out float firstSampledLobePdf,
+  out float firstSampledSolidAnglePdf,
+  out bool firstSampledLobeIsSpecular)
+{
+  // Construct RNG as it is not carried in the path state
+  RNG randomState = createRNG(pixelCoordinate, cb.frameIdx, PathState::calculateRNGOffsetOnFirstBounce(kRNGOffsetSampleFirstBounceDirection));
+
+  PolymorphicSurfaceMaterialInteraction indirectSurfaceMaterialInteraction =
+    disableThinOpaque
+      ? polymorphicSurfaceMaterialInteractionWithoutThinOpaque(primaryPolymorphicSurfaceMaterialInteraction)
+      : primaryPolymorphicSurfaceMaterialInteraction;
+
+  // Note: Set the perceptual roughness only in the case of a material actually having roughness 
+  // (which for now is only opaque, but may change in the future).
+  perceptualRoughness = 0;
+
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  {
+    perceptualRoughness = roughnessToPerceptualRoughness(
+      opaqueSurfaceMaterialInteractionCreate(primaryPolymorphicSurfaceMaterialInteraction).isotropicRoughness);
+  }
+
+  // Note: Throughput starts off by dividing by the PDF for the integration surface from the g-buffer pass.
+  // This is done to account for PSR-related decisions into the throughput so that the integration output (which is
+  // stochastic, unlike the emissive outputs from the g-buffer pass) will not lose energy.
+  throughput = 1.0f / integrationSurfacePdf;
+
+  const bool oldInsideMedium = insideMedium;
+  
+  // Sample a new direction
+  // Note: If this sample is invalid the throughput and solid angle pdf will be set to 0. Since this throughput is written right out
+  // into the throughput sent to the indirect integration pass though, no check needs to exist to handle this, as it will indicate that
+  // the path should terminate properly. This is in contrast to the indirect pass where the throughput from sampling a direction is not
+  // immediately accumulated into the path's throughput and requires more careful handling, especially since russian roulette plays more
+  // a role in setting the continuation flag there, whereas here it just modifies the throughput. This is because russian roulette may
+  // not be throughput based or may clamp the minimum probability like it does here in the direct integrator, so care must be taken to
+  // not have this dispatch rays on otherwise invalid direction samples.
+  sampledRay = sampleDirection(randomState, insideMedium, throughput,
+                               primaryRay, primaryMinimalRayInteraction, primaryMinimalSurfaceInteraction,
+                               indirectSurfaceMaterialInteraction,
+                               firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf,
+                               true);
+
+  // Set the material medium index if a medium was entered or exited
+  mediumChanged = evalMediumChange(oldInsideMedium, insideMedium, indirectSurfaceMaterialInteraction, mediumMaterialIndex);
+  
+  // Set the first sampled lobe type
+
+  firstSampledLobeIsSpecular = true;
+
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(indirectSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  {
+    // Note: Opacity on opaque objects treated as a specular lobe as it should be filtered like a reflection (not blurred).
+    firstSampledLobeIsSpecular = firstRayPathSampledLobe != opaqueLobeTypeDiffuseReflection;
+  }
+
+  // Apply Russian Roulette prior to checking this ray path being valid to integrate
+  calculateRussianRouletteOnFirstBounce(randomState, throughput, firstSampledSolidAnglePdf);
+}
+
+void sampleAndStoreIndirectRayPathSample(
+  u16vec2 pixelCoordinate,
+  uvec2 compactedCoordinate,
+  Ray primaryRay,
+  float integrationSurfacePdf,
+  MinimalRayInteraction primaryMinimalRayInteraction, 
+  MinimalSurfaceInteraction primarySurfaceInteraction,
+  PolymorphicSurfaceMaterialInteraction primaryPolymorphicSurfaceMaterialInteraction,
+  inout GeometryFlags geometryFlags)
+{
+  // Only stored back when the medium changes, in which case evalMediumChange overwrites it.
+  uint mediumMaterialIndex = SURFACE_INDEX_INVALID;
+  bool insideMedium = geometryFlags.insideMedium;
+
+  bool mediumChanged;
+  Ray sampledRay;
+  vec3 throughput;
+  float perceptualRoughness;
+  uint8_t firstRayPathSampledLobe;
+  float firstSampledSolidAnglePdf;
+  float firstSampledLobePdf;
+  bool firstSampledLobeIsSpecular;
+
+  // SHaRC and NRC primary-query paths share this sample, so it must retain the full training BSDF.
+  bool disableThinOpaque = cb.sssArgs.disableThinOpaqueInSecondaryRays && !cb.enableSharc && !cb.nrcArgs.queryForThinOpaquePrimaryView;
+
+  // Sample an indirect ray
+  sampleIndirectRayForFirstBounce(pixelCoordinate, primaryRay, integrationSurfacePdf,
+                                  primaryMinimalRayInteraction, 
+                                  primarySurfaceInteraction,
+                                  primaryPolymorphicSurfaceMaterialInteraction,
+                                  disableThinOpaque,
+                                  mediumMaterialIndex, insideMedium, 
+                                  mediumChanged, sampledRay, throughput, perceptualRoughness, 
+                                  firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf, firstSampledLobeIsSpecular);
+
+  // Serialize out the Medium Material Index if it changed
+  if (mediumChanged)
+  {
+    imageStore(SharedMediumMaterialIndex, ivec2(compactedCoordinate), mediumMaterialIndex);
+  }
+
+  // Output the sampled lobe information for the Indirect integration pass
+  aliasedData0.IndirectRayOriginDirection[compactedCoordinate] = vec4(
+    sampledRay.origin,
+    uintBitsToFloat(float2x32ToSnorm2x16(sphereDirectionToSignedOctahedral(sampledRay.direction))));
+  // NV-DXVK start: Track the actual first lobe independently of its denoising classification.
+  const bool isSpecularVisibilityPath = cameraVisibilityAfterSample(true,
+    polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction), firstRayPathSampledLobe);
+  IndirectThroughputConeRadius[compactedCoordinate] = vec4(throughput,
+    packCameraVisibilityConeRadius(sampledRay.coneRadius, isSpecularVisibilityPath));
+  // NV-DXVK end
+  aliasedData1.IndirectFirstHitPerceptualRoughness[compactedCoordinate] = perceptualRoughness;
+
+  IndirectSampleData indirectSampleData;
+  indirectSampleData.firstSampledLobeIsSpecular = firstSampledLobeIsSpecular;
+  indirectSampleData.firstSampledLobePdf = firstSampledLobePdf;
+  indirectSampleData.firstSampledSolidAnglePdf = firstSampledSolidAnglePdf;
+  indirectSampleData.firstSampledLobeIsOpacityTransmission =
+    polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque &&
+    firstRayPathSampledLobe == opaqueLobeTypeOpacityTransmission;
+  indirectSampleData.store(compactedCoordinate, aliasedData2.IndirectFirstSampledLobeData);
+
+  float totalPdf = 0;
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  {
+    const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction = opaqueSurfaceMaterialInteractionCreate(primaryPolymorphicSurfaceMaterialInteraction);
+    totalPdf = NEECacheUtils.calculateBSDFSampleTotalPDF(opaqueSurfaceMaterialInteraction, primaryMinimalRayInteraction.viewDirection, sampledRay.direction, firstSampledSolidAnglePdf, firstSampledLobeIsSpecular);
+  }
+  
+  NeeCacheThreadTask[compactedCoordinate] = asuint(vec2(totalPdf, 0));
+
+  // Store the Geometry Flags with the new path information if it changed
+  if (insideMedium != geometryFlags.insideMedium || firstSampledLobeIsSpecular != geometryFlags.firstSampledLobeIsSpecular)
+  {
+    geometryFlags.insideMedium = insideMedium;
+    geometryFlags.firstSampledLobeIsSpecular = firstSampledLobeIsSpecular;
+    geometryFlagsWriteToGBuffer(geometryFlags, ivec2(compactedCoordinate), SharedFlags);
+  }
+ }
+
+void integrateDirectPath(
+  inout RNG randomState, uvec2 pixelCoordinate, uvec2 compactedCoordinate,
+  GeometryFlags geometryFlags, float integrationSurfacePdf,
+  Ray primaryRay, MinimalRayInteraction primaryMinimalRayInteraction, MinimalSurfaceInteraction primarySurfaceInteraction,
+  uint32_t primaryPackedGeometryTBN,
+  PolymorphicSurfaceMaterialInteraction primaryPolymorphicSurfaceMaterialInteraction)
+{
+
+  // Note: Throughput starts off by dividing by the PDF for the integration surface from the g-buffer pass.
+  // This is done to account for PSR-related decisions into the throughput so that the integration output (which is
+  // stochastic, unlike the emissive outputs from the g-buffer pass) will not lose energy.
+  vec3 throughput = 1.0f / integrationSurfacePdf;
+
+  // Note: Emission not added in for the primary vertex as it is handled already by the G-Buffer
+  // pass. This is done because these contributions are noise-free and do not need to be denoised.
+
+  vec3 diffuseLobeRadiance = vec3(0.0f, 0.0f, 0.0f);
+  vec3 specularLobeRadiance = vec3(0.0f, 0.0f, 0.0f);
+  float lightHitDistance = 0.0f;
+  float illuminance = 0;
+
+  if (cb.enableDirectLighting && polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  {
+    OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction = opaqueSurfaceMaterialInteractionCreate(primaryPolymorphicSurfaceMaterialInteraction);
+
+    // Select a light for NEE
+
+    LightSample lightSample;
+    float inverseSelectionPdf;
+    bool rtxdiLightSampleValid = false;
+    bool risLightSampleValid = false;
+    // Note: The Ray Portal index that the NEE light sample should be assumed to be sampled through.
+    // Set to the invalid index if the light was not sampled through a Ray Portal.
+    uint8_t sampledTransportPortalIndex = invalidRayPortalIndex;
+
+    // Note: Use RTXDI for NEE only if it is requested and if the primary surface is being integrated as
+    // running RTXDI on secondary surfaces will attempt to use lights from the primary surface which results
+    // in poor quality lighting if the surface is in a significantly different spatial location.
+    uint16_t lightIdx = kInvalidLightIdx;
+    if (
+      cb.enableRtxdi &&
+      geometryFlags.primarySelectedIntegrationSurface)
+    {
+      // Select and sample a light for NEE via RTXDI
+      rtxdiLightSampleValid = sampleLightRTXDI(
+        pixelCoordinate,
+        primarySurfaceInteraction,
+        lightSample, inverseSelectionPdf, sampledTransportPortalIndex, lightIdx);
+    }
+    else
+    {
+      // Select and sample a light for NEE via RIS
+      risLightSampleValid = sampleLightRIS(
+        randomState,
+        primarySurfaceInteraction, opaqueSurfaceMaterialInteraction, primaryMinimalRayInteraction.viewDirection,
+        lightSample, inverseSelectionPdf, lightIdx);
+    }
+
+    const bool isDiffusionProfileSss = (cb.sssArgs.enableDiffusionProfile && isSubsurfaceDiffusionProfileMaterial(opaqueSurfaceMaterialInteraction));
+
+    // Evaluate NEE
+    if (rtxdiLightSampleValid || risLightSampleValid || isDiffusionProfileSss)
+    {
+      bool hasOpaqueHit = false;
+      const bool isValidLightSample = (rtxdiLightSampleValid || risLightSampleValid);
+      evalNEEPrimary(
+        throughput, pixelCoordinate, compactedCoordinate,
+        diffuseLobeRadiance, specularLobeRadiance, lightHitDistance, hasOpaqueHit, illuminance,
+        isValidLightSample, lightSample,
+        inverseSelectionPdf, sampledTransportPortalIndex, geometryFlags,
+        primaryRay, primaryMinimalRayInteraction, primarySurfaceInteraction, primaryPackedGeometryTBN,
+        opaqueSurfaceMaterialInteraction,
+        randomState);
+
+      if (rtxdiLightSampleValid && hasOpaqueHit && cb.enableRtxdiDiscardInvisibleSamples)
+      {
+        RTXDI_Reservoir reservoir = RAB_LoadReservoir(pixelCoordinate, RTXDI_GetSpatialOutputPage());
+
+        reservoir.lightIdx = RTXDI_INVALID_LIGHT_INDEX;
+        reservoir.weightSum = 0;
+
+        RAB_StoreReservoir(reservoir, pixelCoordinate, RTXDI_GetSpatialOutputPage());
+      }
+    }
+  }
+
+  // Output direct lighting radiance information
+
+  // The radiance buffers are compacted, but the RTXDI illuminance below is not.
+  // The gradients pass reads it next frame at a reprojected coordinate.
+  if (geometryFlags.primarySelectedIntegrationSurface)
+  {
+    // Note: Output split direct lighting contribution only if the selected integration surface is primary,
+    // the secondary surface uses a combined lighting contribution.
+    PrimaryDirectDiffuseLobeRadianceHitDistance[compactedCoordinate] =
+      sanitizeRadianceHitDistance(diffuseLobeRadiance, lightHitDistance);
+    PrimaryDirectSpecularLobeRadianceHitDistance[compactedCoordinate] =
+      sanitizeRadianceHitDistance(specularLobeRadiance, lightHitDistance);
+    // Store the surface illuminance for gradient computation.
+    if (cb.rtxdiIlluminanceAllocated)
+    {
+      PrimaryRtxdiIlluminance[pixelCoordinate] = illuminance;
+    }
+
+    if (cb.sparseRenderingArgs.shadowEdgeUsesReflectedLight)
+    {
+      // Multiplying by the PDF removes the integration surface selection's 1/pdf, so this matches the post-RR luminance that the shadow edge visibility compares it with.
+      const vec3 reflectedRadiance = (diffuseLobeRadiance + specularLobeRadiance) * integrationSurfacePdf;
+      float reflectedLuminance = calcBt709Luminance(reflectedRadiance);
+
+      // The shadow edge visibility compares this with the post-RR luminance, which a PSR path's attenuation dims.
+      // That luminance has the layers in front of the primary hit divided out, so only the rest of the attenuation applies here.
+      if (geometryFlags.performedAnyPSR())
+      {
+        const vec3 attenuation = unpackAttenuation(PrimaryAttenuation[compactedCoordinate]);
+        reflectedLuminance = calcBt709Luminance(reflectedRadiance * attenuation);
+        if (cb.sparseRenderingArgs.importanceArgs.useNoiselessShare && !cb.writeColorBeforeTransparencyGuide)
+        {
+          reflectedLuminance /= max(SparseLayerTransmittance[pixelCoordinate], kMinLayerTransmittance);
+        }
+      }
+
+      SparseDirectReflectedLuminance[pixelCoordinate] = reflectedLuminance;
+    }
+  }
+  else
+  {
+    float4 secondaryCombinedDiffuseLobeRadianceHitDistance;
+    float4 secondaryCombinedSpecularLobeRadianceHitDistance;
+
+    // Note: For secondary surfaces, output the direct lighting radiance for the opposing lobe as usual and set
+    // the current lobe direct lighting radiance into the current lobe output, intended to be summed into in
+    // the indirect signal (as this acts as a fine way to carry the state between passes, the actual
+    // output packing/firefly filtering will happen in the demodulate pass as well).
+    if (geometryFlags.firstSampledLobeIsSpecular)
+    {
+      secondaryCombinedDiffuseLobeRadianceHitDistance = sanitizeRadianceHitDistance(diffuseLobeRadiance, lightHitDistance);
+      secondaryCombinedSpecularLobeRadianceHitDistance = float4(specularLobeRadiance, kEmptyPixelHitDistance);
+    }
+    else
+    {
+      secondaryCombinedDiffuseLobeRadianceHitDistance = float4(diffuseLobeRadiance, kEmptyPixelHitDistance);
+      secondaryCombinedSpecularLobeRadianceHitDistance = sanitizeRadianceHitDistance(specularLobeRadiance, lightHitDistance); 
+    }
+
+    SecondaryCombinedDiffuseLobeRadianceHitDistance[compactedCoordinate] = secondaryCombinedDiffuseLobeRadianceHitDistance;
+    SecondaryCombinedSpecularLobeRadianceHitDistance[compactedCoordinate] = secondaryCombinedSpecularLobeRadianceHitDistance;
+    if (cb.rtxdiIlluminanceAllocated)
+    {
+      PrimaryRtxdiIlluminance[pixelCoordinate] = 0;
+    }
+  }
+  
+  integratorDirectPathOutputDebugView(pixelCoordinate, compactedCoordinate, geometryFlags);
+}
+
+void integratorDirectPathOutputDebugView(
+  uvec2 pixelCoordinate,
+  uvec2 compactedCoordinate,
+  GeometryFlags geometryFlags)
+{
+  IndirectSampleData indirectSampleData;
+
+  switch(cb.debugView)
+  {
+  default:
+  case DEBUG_VIEW_DISABLED:
+    break;
+  case DEBUG_VIEW_NOISY_SECONDARY_DIRECT_DIFFUSE_RADIANCE:
+  {
+    if (!geometryFlags.primarySelectedIntegrationSurface)  
+      storeInDebugView(pixelCoordinate, SecondaryCombinedDiffuseLobeRadianceHitDistance[compactedCoordinate].xyz);
+    else
+      storeInDebugView(pixelCoordinate, 0);
+    break;
+  }
+  case DEBUG_VIEW_NOISY_SECONDARY_DIRECT_SPECULAR_RADIANCE:
+  {
+    if (!geometryFlags.primarySelectedIntegrationSurface)  
+      storeInDebugView(pixelCoordinate, SecondaryCombinedSpecularLobeRadianceHitDistance[compactedCoordinate].xyz);
+    else
+      storeInDebugView(pixelCoordinate, 0);
+    break;
+  }
+  case DEBUG_VIEW_NOISY_SECONDARY_DIRECT_RADIANCE:
+  {
+    if (!geometryFlags.primarySelectedIntegrationSurface)  
+    {
+      storeInDebugView(pixelCoordinate, 
+        SecondaryCombinedDiffuseLobeRadianceHitDistance[compactedCoordinate].xyz +
+        SecondaryCombinedSpecularLobeRadianceHitDistance[compactedCoordinate].xyz);
+    }
+    break;
+  }
+  case DEBUG_VIEW_INDIRECT_FIRST_HIT_PERCEPTUAL_ROUGHNESS:
+    storeInDebugView(pixelCoordinate, aliasedData1.IndirectFirstHitPerceptualRoughness[compactedCoordinate]);
+    break;
+  case DEBUG_VIEW_INTEGRATE_INDIRECT_FIRST_RAY_THROUGHPUT:
+    storeInDebugView(pixelCoordinate, IndirectThroughputConeRadius[compactedCoordinate].xyz);
+    break;
+  case DEBUG_VIEW_INTEGRATE_INDIRECT_FIRST_SAMPLED_LOBE_PDF:
+    indirectSampleData.load(compactedCoordinate, aliasedData2.IndirectFirstSampledLobeData);
+    storeInDebugView(pixelCoordinate, indirectSampleData.firstSampledLobePdf);
+    break;
+  case DEBUG_VIEW_INTEGRATE_INDIRECT_FIRST_SAMPLED_SOLID_ANGLE_PDF:
+    indirectSampleData.load(compactedCoordinate, aliasedData2.IndirectFirstSampledLobeData);
+    storeInDebugView(pixelCoordinate, indirectSampleData.firstSampledSolidAnglePdf);
+    break;
+  case DEBUG_VIEW_NAN:
+  {
+    bool isValid = true;
+    
+    // DEBUG_VIEW_NOISY_SECONDARY_DIRECT_DIFFUSE_RADIANCE
+    // DEBUG_VIEW_NOISY_SECONDARY_DIRECT_SPECULAR_RADIANCE
+    if (!geometryFlags.primarySelectedIntegrationSurface)  
+    {
+      isValid &= isValidValue(SecondaryCombinedDiffuseLobeRadianceHitDistance[compactedCoordinate]);
+      isValid &= isValidValue(SecondaryCombinedSpecularLobeRadianceHitDistance[compactedCoordinate]);
+    }
+
+    // DEBUG_VIEW_INDIRECT_FIRST_HIT_PERCEPTUAL_ROUGHNESS
+    isValid &= isValidValue(aliasedData1.IndirectFirstHitPerceptualRoughness[compactedCoordinate]);
+
+    // DEBUG_VIEW_INTEGRATE_INDIRECT_FIRST_RAY_THROUGHPUT
+    isValid &= isValidValue(IndirectThroughputConeRadius[compactedCoordinate].xyz);
+
+    indirectSampleData.load(compactedCoordinate, aliasedData2.IndirectFirstSampledLobeData);
+
+    // DEBUG_VIEW_INTEGRATE_INDIRECT_FIRST_SAMPLED_LOBE_PDF
+    isValid &= isValidValue(indirectSampleData.firstSampledLobePdf);
+
+    // DEBUG_VIEW_INTEGRATE_INDIRECT_FIRST_SAMPLED_SOLID_ANGLE_PDF
+    isValid &= isValidValue(indirectSampleData.firstSampledSolidAnglePdf);
+
+    accumulateInDebugViewAnd(pixelCoordinate, isValid);
+    break;
+  }
+  }
+}
+

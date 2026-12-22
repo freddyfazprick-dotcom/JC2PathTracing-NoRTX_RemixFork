@@ -1,0 +1,631 @@
+/*
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/sharc/sharc.slangh"
+#include "rtx/concept/ray_portal/ray_portal.slangh"
+#include "rtx/utility/packing.slangh"
+// NV-DXVK start: Camera visibility tracking across sampled interactions.
+#include "rtx/utility/camera_transport.slangh"
+// NV-DXVK end
+#include "rtx/algorithm/resolve_expanded.slangh"
+#include "rtx/external/NRC.slangh"
+#include "rtx/algorithm/rng_offsets.slangh"
+
+// The maximum value to use in throughput-related division operations to prevent an overflow to infinity.
+// This effectively will clamp any throughput values higher than this value to this value during any division
+// operations as well. Set similarly to the materialMaximum value just below the limit of 16 bit floats.
+static const float kThroughputClampedDivisionMaximum = 65000.0f;
+
+#define NEE_CACHE_STATE_DISABLED 0
+#define NEE_CACHE_STATE_LAST_ENABLED 1
+#define NEE_CACHE_STATE_ENABLED 2
+
+// Backs PathState::segmentHitDistance outside the payload.
+// It is only valid within the invocation that resolved the segment, because no caller reads it after the trace.
+static float pathStateSegmentHitDistance;
+
+// Path state to be passed to functions (or the CHS) handling a path vertex.
+struct PathState : IBasePayloadState
+{
+  // Note: These ray properties are passed into the function with the state of the
+  // ray being cast as an input, and then set to the new state of the sampled ray
+  // (if applicable) as an output.
+  vec3 _origin;
+  float accumulatedHitDistance; // unused (1b - sign bit)
+
+  // Note: Radiance, throughput and hit distances are passed in and then written back out
+  // so they can be accumulated into in the path tracing loop.
+  vec3 radiance;
+
+  f16vec3 throughput;
+  float16_t firstBounceHitDistance; // Note: The total hit distance of the resolve for the first bounce.
+#if NEE_CACHE_ENABLE
+  uint16_t neeCacheCellOffset;
+#endif
+#if NEE_CACHE_ENABLE || ENABLE_NRC
+  float16_t solidAnglePdf; // unused (1b - sign bit)
+#endif
+  float16_t coneSpreadAngle; // unused (1b - sign bit)
+  // NV-DXVK start: The radius sign bit records specular camera visibility eligibility.
+  float16_t _coneRadius;
+  // NV-DXVK end
+  
+  uint mediumMaterialIndex;
+  f16vec3 _direction;
+  // Four packed bytes, so that they occupy one register instead of four.
+  uint _packedBytes; // [0-7]: flags
+                     //   continueResolving(bool:1b)
+                     //   continuePath(bool:1b)
+                     //   insideMedium(bool:1b)
+                     //   decalEncountered(bool:1b)
+                     //   restirGiHasHitGeometry(bool:1b)
+                     //   restirGiHasHitOpaque(bool:1b)
+                     //   enableNeeCacheAfterFirstBounce(bool:1b)
+                     //   restirGiHasFoundRoughSurface(bool:1b)
+                     // [8-15]: rayMask
+                     // [16-23]: PortalSpace(uint:2b),
+                     //          indirectLightPortalID(uint:2b),
+                     //          bounceIteration(uint:4b)
+                     // [24-31]: roughness (unorm8)
+
+  // Need to track pixel coordinate for sparse rendering where threads can remap to different pixels
+  u16vec2 _pixelCoordinate;
+
+#if ENABLE_NRC
+
+  // Holds NRC's path buffer index, which is the compacted coordinate for a query path.
+  // It is the training-space coordinate for a training path.
+  u16vec2 _nrcPixelIndex;
+
+  uint nrcData0;  // NrcQuery:
+                  //  uint packedPrefixThroughput
+                  // NrcUpdate:
+                  //  f16vec3 throughputFullPath.xy
+  uint nrcData1;  // NrcQuery:
+                  //  [0 - NRC_MAX_REQUIRED_BITS_IN_PATH_STATE_QUERY_BUFFER_INDEX] - uint queryBufferIndex  
+                  //  [30] - bool writeFinalPathInfo
+                  //  [31] - bool isNrcUpdate | !isNrcQuery
+                  // NrcUpdate:
+                  //  [0-15] f16vec3 throughputFullPath.z;
+                  //  [30] - bool writeFinalPathInfo
+                  //  [31] - bool isNrcUpdate | !isNrcQuery
+
+  NrcPackableFloat primarySpreadRadius; ///< Approximated as `d^2 / cos` at primary hit.
+  NrcPackableFloat cumulSpreadRadius; ///< Square root of the cumulative area spread at the current path vertex.
+
+  NrcPackableUint packedData; ///< The number of vertices processed, flags and termination reason
+  NrcPackableFloat brdfPdf;
+
+  // NRC resets path state's throughput on each bounce, but some parts of the PT
+  // require accrued throughput along the full path regardless
+  // Note: valid for isNrcUpdate == true
+  property vec3 throughputFullPath
+  {
+    get 
+    {
+      return vec3(
+        uint16BitsToF32(nrcData0),
+        uint16BitsToF32(nrcData0 >> 16),
+        uint16BitsToF32(nrcData1));
+    }
+
+    set
+    {
+      nrcData0 = uint(float16BitsToUint16(float16_t(newValue.x)))
+               | (uint(float16BitsToUint16(float16_t(newValue.y))) << 16);
+      nrcData1 = (nrcData1 & 0xFFFF0000) 
+               | uint(float16BitsToUint16(float16_t(newValue.z)));
+    }
+  }
+
+  // Note: valid for isNrcQuery == true
+  property uint packedPrefixThroughput
+  {
+    get { return nrcData0; }
+    set { nrcData0 = newValue; }
+  }
+
+  // Note: valid for isNrcQuery == true
+  property uint queryBufferIndex
+  {
+#if NRC_MAX_REQUIRED_BITS_IN_PATH_STATE_QUERY_BUFFER_INDEX == 26    
+    get { return nrcData1 & NRC_QUERY_BUFFER_INDEX_MASK; }
+    set { nrcData1 = (nrcData1 & ~NRC_QUERY_BUFFER_INDEX_MASK) | (newValue & NRC_QUERY_BUFFER_INDEX_MASK); }
+#else
+    Validate  bit utilization in nrcData1 and update the bit target in the if check
+#endif    
+  }
+
+  property bool writeFinalPathInfo
+  {
+    get { return packedFlagGet(nrcData1, 1 << 30); }
+    set { nrcData1 = packedFlagAssign(nrcData1, 1 << 30, newValue); }
+  }
+
+  // Returns whether the pixel is integrating a path for NrcUpdate 
+  property bool isNrcUpdate 
+  {
+    get { return packedFlagGet(nrcData1, 1 << 31); }
+    set { nrcData1 = packedFlagAssign(nrcData1, 1 << 31, newValue); }
+  }
+
+  // Returns whether the pixel is integrating a path for NrcQuery
+  property bool isNrcQuery 
+  {
+    get { return !isNrcUpdate; }
+    set { isNrcUpdate = !newValue; }
+  }
+
+  property NrcPathState nrcPathState 
+  {
+    get 
+    {
+      NrcPathState _nrcPathState;
+      
+      if (isNrcQuery)
+      {
+        _nrcPathState.queryBufferIndex = queryBufferIndex;
+        _nrcPathState.packedPrefixThroughput = packedPrefixThroughput;
+      }
+      else // isNrcUpdate
+      {
+        // Unused in NRC update
+        _nrcPathState.queryBufferIndex = 0;
+        _nrcPathState.packedPrefixThroughput = 0;
+      }
+
+      _nrcPathState.primarySpreadRadius = primarySpreadRadius; 
+      _nrcPathState.cumulSpreadRadius = cumulSpreadRadius;
+      _nrcPathState.packedData = packedData;
+      _nrcPathState.brdfPdf = brdfPdf;
+
+      return _nrcPathState;
+    }
+
+    set
+    {
+      if (isNrcQuery)
+      {
+        queryBufferIndex = newValue.queryBufferIndex;
+        packedPrefixThroughput = newValue.packedPrefixThroughput;
+      } 
+
+      primarySpreadRadius = newValue.primarySpreadRadius;
+      cumulSpreadRadius = newValue.cumulSpreadRadius;
+      packedData = newValue.packedData;
+      brdfPdf = newValue.brdfPdf;
+    }
+  }
+
+  // Property to get nrc pixel coordinate
+  // if isNrcUpdate == true => returns nrc update pixel coordinate
+  //  Note: this is different from gbuffer pixel coordinate for NRC update pixels. 
+  // if isNrcQuery == true => returns nrc query pixel coordinate
+  property u16vec2 pixelCoordinate 
+  {
+    get
+    {
+      if (isNrcQuery)
+      {
+        return _pixelCoordinate;
+      }
+      else
+      {
+        // A training path's own coordinate is the one NRC indexes it by, so the two coincide.
+        return _nrcPixelIndex;
+      }
+    }
+
+    set 
+    { 
+      _pixelCoordinate = newValue; 
+    }
+  }
+
+  property u16vec2 nrcPixelIndex
+  {
+    get { return _nrcPixelIndex; }
+    set { _nrcPixelIndex = newValue; }
+  }
+
+  property uint8_t pathMaxBounces
+  {
+    get
+    {
+      if (isNrcUpdate)
+      {
+        return cb.nrcArgs.updatePathMaxBounces;
+      }
+      else
+      {
+        return cb.pathMaxBounces;
+      }
+    }
+  }
+
+  property RussianRouletteMode russianRouletteMode
+  {
+    get
+    {
+      if (isNrcUpdate)
+      {
+        // Specular throughput biases NRC, so use throughput based mode unconditionally during update
+        return RussianRouletteMode::ThroughputBased;
+      }
+      else
+      {
+        return cb.russianRouletteMode;
+      }
+    }
+  }
+#else
+
+  // Property to get pixel coordinate
+  property u16vec2 pixelCoordinate 
+  {
+    get 
+    {
+      return _pixelCoordinate;
+    }
+
+    set 
+    { 
+      _pixelCoordinate = newValue; 
+    }
+  }
+
+  property uint8_t pathMaxBounces
+  {
+    get
+    {
+      return cb.pathMaxBounces;
+    }
+  }
+
+  property RussianRouletteMode russianRouletteMode
+  {
+    get
+    {
+      return cb.russianRouletteMode;
+    }
+  }
+#endif
+
+#if SHARC_QUERY
+  float prevPerceptualRoughness;
+#endif
+
+#if SHARC_UPDATE
+  SharcState sharcState;
+#endif 
+
+#if SHARC_UPDATE && SHARC_QUERY
+  // Update paths leave prevPerceptualRoughness unused, so a negative value marks them.
+  property bool isSharcUpdate
+  {
+    get { return prevPerceptualRoughness < 0.0f; }
+    set { prevPerceptualRoughness = newValue ? -1.0f : 0.0f; }
+  }
+#else
+  property bool isSharcUpdate
+  {
+    get { return SHARC_UPDATE != 0; }
+    set { }
+  }
+#endif
+
+  // Variants without a reader keep these out of the payload.
+#if !NEE_CACHE_ENABLE
+  property uint16_t neeCacheCellOffset
+  {
+    get { return 0; }
+    set { }
+  }
+#endif
+
+#if !(NEE_CACHE_ENABLE || ENABLE_NRC)
+  property float16_t solidAnglePdf
+  {
+    get { return 0.0h; }
+    set { }
+  }
+#endif
+
+  // Passthrough accessors
+  property float3 origin 
+  {
+    get { return _origin; }
+    set { _origin = newValue; }
+  }
+
+  property float coneRadius
+  {
+    // NV-DXVK start: Preserve the camera path flag when updating the nonnegative radius.
+    get { return abs(_coneRadius); }
+    set { _coneRadius = uint16BitsToHalf((float16BitsToUint16(float16_t(newValue)) & 0x7fff) | (float16BitsToUint16(_coneRadius) & 0x8000)); }
+    // NV-DXVK end
+  }
+
+  // NV-DXVK start: Diffuse scattering permanently disables emission-off camera visibility.
+  property bool isSpecularVisibilityPath
+  {
+    get { return (float16BitsToUint16(_coneRadius) & 0x8000) != 0; }
+    set { _coneRadius = uint16BitsToHalf((float16BitsToUint16(_coneRadius) & 0x7fff) | (newValue ? 0x8000 : 0)); }
+  }
+  // NV-DXVK end
+
+  property float segmentHitDistance 
+  {
+    get { return pathStateSegmentHitDistance; }
+    set { pathStateSegmentHitDistance = newValue; }
+  }
+
+  property uint8_t rayMask
+  {
+    get { return uint8_t((_packedBytes >> 8) & 0xffu); }
+    set { _packedBytes = (_packedBytes & 0xffff00ffu) | (uint(newValue) << 8); }
+  }
+
+  // Flags
+  // Note: Needed output for Resolve function. Indicates that more resolve work needs to happen
+  // and hits should not be counted until finished. Could be omitted from input memory payload
+  // if extra flag space is needed, but kept there for now for simplicity.
+  property bool continueResolving
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 0); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 0, newValue); }
+  }
+
+  // Note: Used as an input and output to indicate when the path should finish. Set to true either
+  // when the max bounce count is hit or when terminated due to a russian roulette style heuristic.
+  property bool continuePath
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 1); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 1, newValue); }
+  }
+
+  // Note: Used to keep track of if a ray is inside a translucent medium or not, used as both an
+  // input and an output to keep a persistent state across calls.
+  property bool insideMedium
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 2); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 2, newValue); }
+  }
+
+  property bool decalEncountered
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 3); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 3, newValue); }
+  }
+
+  property bool restirGiHasHitGeometry
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 4); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 4, newValue); }
+  }
+
+  property bool restirGiHasHitOpaque
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 5); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 5, newValue); }
+  }
+
+  property bool enableNeeCacheAfterFirstBounce
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 6); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 6, newValue); }
+  }
+
+  property bool restirGiHasFoundRoughSurface
+  {
+      get { return packedFlagGet(_packedBytes, 1u << 7); }
+      set { _packedBytes = packedFlagAssign(_packedBytes, 1u << 7, newValue); }
+  }
+
+  property bool directionAltered
+  {
+      get { return false; }
+      set { }
+  }
+
+  // Water silhouettes are only tested in the primary G-buffer pass.
+  property float waterSurfaceDistance
+  {
+      get { return 0.0f; }
+      set { }
+  }
+
+  property bool skipWaterSilhouette
+  {
+      get { return false; }
+      set { }
+  }
+
+  // Indirect rays continue from the offset ray origin
+  property bool continueAlongRay
+  {
+      get { return false; }
+      set { }
+  }
+
+  // Packed members
+
+  property vec3 direction
+  {
+      get { return _direction; }
+      set { _direction = f16vec3(newValue); }
+  }
+
+  // Track the portal ID that an indirect ray crosses
+  property PortalSpace2BitsType portalSpace
+  {
+      get { return (PortalSpace2BitsType)((_packedBytes >> 16) & 0b11u); }
+      set { _packedBytes = (_packedBytes & ~(0b11u << 16)) | ((uint)newValue << 16); }
+  }
+
+  property uint8_t indirectLightPortalID
+  {
+      get { return (uint8_t)((_packedBytes >> 18) & 0b11u); }
+      set { _packedBytes = (_packedBytes & ~(0b11u << 18)) | ((uint(newValue) & 0b11u) << 18); }
+  }
+
+  property uint8_t bounceIteration
+  {
+      get { return (uint8_t)((_packedBytes >> 20) & 0xfu); }
+      set { _packedBytes = (_packedBytes & ~(0xfu << 20)) | ((uint(newValue) & 0xfu) << 20); }
+  }
+
+  property vec4 accumulatedRotation
+  {
+      get { return getIdentityQuaternion(); }
+      set { }
+  }
+
+  property float gbufferPerceptualRoughness
+  {
+      get { return unorm8ToF32(uint8_t(_packedBytes >> 24)); }
+      set { _packedBytes = (_packedBytes & 0x00ffffffu) | (uint(f32ToUnorm8(newValue)) << 24); }
+  }
+
+  // Methods
+
+  // Calculates an RNG offset at a start of a bounce set in the path state
+  uint calculateRNGOffset(uint sampleOffset) 
+  {
+    return bounceIteration * kApproxRNGSamplesPerBounce + sampleOffset;
+  }
+
+  static uint calculateRNGOffsetOnFirstBounce(uint sampleOffset) 
+  {
+    return sampleOffset;
+  }
+
+  vec3 calculateFullThroughput()
+  {
+#if ENABLE_NRC
+    if (isNrcUpdate)
+    {
+      return throughputFullPath * throughput;
+    }
+    else 
+    {
+      return throughput; 
+    }
+#else
+    return throughput;
+#endif  
+  }
+
+  // Note: pathState.bounceIteration >= pathState.pathMaxBounces case is not handled and expected to be handled by the caller
+  bool calculateUseRussianRoulette()
+  {
+    bool useRussianRoulette = 
+      cb.enableRussianRoulette && 
+      bounceIteration >= cb.pathMinBounces;
+
+#if ENABLE_NRC
+    useRussianRoulette = useRussianRoulette && NrcCanUseRussianRoulette(nrcPathState);
+
+    if (isNrcUpdate)
+    {
+      useRussianRoulette = useRussianRoulette && cb.nrcArgs.updateAllowRussianRoulette;
+    }
+#endif    
+#if SHARC_UPDATE
+    if (isSharcUpdate)
+    {
+      useRussianRoulette = useRussianRoulette && cb.sharcArgs.updateAllowRussianRoulette;
+    }
+#endif
+
+    return useRussianRoulette;
+  }
+
+  // Note: Using separate accumulation for particles and whatever else as while they should be visible in reflections
+  // through indirect paths, they do not need to be evaluated with particularly high quality. This is only done for the
+  // first bounce as past that all particles and similar things will be skipped anyways.
+  bool getSeparateUnorderedApproximationsActive()
+  {
+    RNG rng = createRNG(pixelCoordinate, cb.frameIdx, 101);
+    return cb.enableSeparateUnorderedApproximations &&
+           cb.enableUnorderedResolveInIndirectRays &&
+           bounceIteration <= 1 && 
+           (!cb.enableProbabilisticUnorderedResolveInIndirectRays || getNextSampleBlueNoise(rng) < getUnorderedApproximationSelectionProbability());
+  }
+
+  // Describe the rate at which we should perform unordered resolve for indirect rays.
+  static const float kUnorderedResolveSelectionProbabilityMin = 1.0f / 16.0f;
+  static const float kUnorderedResolveSelectionProbabilityMax = 1.0f / 2.0f;
+
+  float getUnorderedApproximationSelectionProbability()
+  {
+    return cb.enableProbabilisticUnorderedResolveInIndirectRays
+             // Note: The use of gbuffer roughness here is just a rough estimator for how important a ray is to the overall path contribution. 
+             //       There are better estimators, however this one is basically free, and provides good quality.  Ideally we want high probability
+             //       when the ray is from a smooth material, and low probability when it is very rough.
+             ? calculateBlueNoisePassProbability(lerp(kUnorderedResolveSelectionProbabilityMax, kUnorderedResolveSelectionProbabilityMin, gbufferPerceptualRoughness))
+             : 1.0f;
+  }
+
+#if defined(RAY_PIPELINE) && defined(RT_SHADER_EXECUTION_REORDERING)
+  bool shouldReorder(out uint coherenceHints, out uint numCoherenceHints)
+  {
+    coherenceHints = 0;
+    numCoherenceHints = 0;
+
+    if (cb.enableSeparateUnorderedApproximations &&
+        cb.enableUnorderedResolveInIndirectRays) 
+    {
+      addCoherenceHintAsLeastImportant1Bit(getSeparateUnorderedApproximationsActive(), coherenceHints, numCoherenceHints);
+    }
+
+#if ENABLE_NRC
+    // Note: it is slightly more performant to have the NRC mode hint second
+    addCoherenceHintAsLeastImportant1Bit(isNrcUpdate, coherenceHints, numCoherenceHints);
+#endif
+#if SHARC_UPDATE && SHARC_QUERY
+    addCoherenceHintAsLeastImportant1Bit(isSharcUpdate, coherenceHints, numCoherenceHints);
+#endif
+    return true;
+  }
+
+#else
+  bool shouldReorder(out uint coherenceHints, out uint numCoherenceHints)
+  {
+    coherenceHints = 0;
+    numCoherenceHints = 0;
+    return false;
+  }
+#endif
+}
+
+struct IndirectPathTextures
+{
+  // slang zero-init adds an empty initializer list in the front end on each decl
+  // this causes resource members to end up uninitialized at that point, which is an error
+  // empty ctor works around this --- see https://github.com/NVIDIAGameWorks/dxvk-remix/pull/117 for details
+  __init() {}
+
+  Texture2D<float4> PrimaryWorldPositionWorldTriangleNormal;
+  RWTexture2D<float4> IndirectRadianceHitDistance;
+};

@@ -1,0 +1,103 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore: [ '**.md' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # What a 32-bit game needs: the 64-bit renderer (.trex) and the bridge (x86 client + x64 server).
+  remix:
+    runs-on: windows-2022
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+
+    - name: Setup Meson
+      run: pip install meson==1.1.0
+
+    - name: Build renderer
+      shell: pwsh
+      run: |
+        . .\build_common.ps1
+        PerformBuild -BuildFlavour release -BuildSubDir _CompRelease_x64 -Backend ninja -EnableTracy false -SkipApics $true -InstallTags output
+
+    - name: Move renderer
+      shell: pwsh
+      run: |
+        New-Item -ItemType Directory _output\.trex | Out-Null
+        Get-ChildItem _output -Exclude .trex | Move-Item -Destination _output\.trex\
+
+    - name: Build bridge
+      shell: pwsh
+      run: |
+        Push-Location bridge
+        .\build_bridge_release.bat
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Pop-Location
+        Copy-Item -Recurse -Path bridge\_output\* -Destination _output\ -Force
+
+    - name: Upload build logs
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: remix-logs
+        path: |
+          _CompRelease_x64\meson-logs\meson-log.txt
+          bridge\_comp*\meson-logs\meson-log.txt
+          update-deps.log
+        if-no-files-found: ignore
+        retention-days: 14
+
+    - name: Upload binaries
+      uses: actions/upload-artifact@v7
+      with:
+        name: remix-release
+        include-hidden-files: true
+        path: _output
+        if-no-files-found: error
+        retention-days: 30
+
+  # Do DXVK's DirectX 10/11 front ends still build against Remix's renderer? Upstream has them switched off.
+  dx10-frontend:
+    runs-on: windows-2022
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
+
+    - name: Setup Meson
+      run: pip install meson==1.1.0
+
+    - name: Build
+      shell: pwsh
+      run: |
+        . .\build_common.ps1
+        SetupBuild -BuildArch x64
+        meson setup --buildtype release --backend ninja -Ddownload_apics=False -Denable_dxgi=true -Denable_d3d11=true -Denable_d3d10=true _CompDX10_x64
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # keep going after errors, so one run lists everything that needs fixing
+        meson compile -C _CompDX10_x64 --ninja-args=-k0 2>&1 | Tee-Object -FilePath dx10-build.log
+        exit $LASTEXITCODE
+
+    - name: Upload build log
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: dx10-logs
+        path: |
+          dx10-build.log
+          _CompDX10_x64\meson-logs\meson-log.txt
+        if-no-files-found: ignore
+        retention-days: 14
