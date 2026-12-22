@@ -20,6 +20,7 @@
 #include <initguid.h>
 #include <d3d10.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <d3dcompiler.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,7 +43,7 @@ static struct {
     int depthFallback;
     float lutStrength, grain, lensCA;
     int borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, sunLat, sunDecl; int gtao, captureKeep, timeSun;
-    float gameLights, frameCap; int lightShadows;   /* v4.43 */
+    float gameLights, frameCap; int lightShadows, hdBudget;   /* v4.43 */
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
 
@@ -113,6 +114,7 @@ static void load_config(void)
     cfg.shaderCache = GetPrivateProfileIntA("JC2FX", "ShaderCache", 1, ini);
     cfg.gameLights = ini_float(ini, "GameLights", "1.0");          /* v4.43: light from the game's own lights (needs JC2Mod) */
     cfg.lightShadows = GetPrivateProfileIntA("JC2FX", "GameLightShadows", 1, ini);
+    cfg.hdBudget = GetPrivateProfileIntA("JC2FX", "HDTextureBudgetMB", 1200, ini);
     cfg.frameCap = ini_float(ini, "FrameCap", "-1");               /* v4.43: -1 auto (even frame pacing), 0 off, N = fps */
     cfg.vulkan = GetPrivateProfileIntA("JC2FX", "Vulkan", 1, ini);
     if (!cfg.depth) cfg.gi = cfg.refl = 0;
@@ -398,6 +400,7 @@ static size_t readable_from(const void *p, size_t want)
 }
 static volatile LONG g_texGuardHits;
 static volatile LONG g_texSize[5];   /* v4.38: compressed game textures created: 4096+, 2048, 1024, 512, smaller */
+#include "hdtex.h"
 static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10_SUBRESOURCE_DATA *init, ID3D10Texture2D **out)
 {
     D3D10_SUBRESOURCE_DATA fixed[64]; void *tmp[64]; int ntmp = 0;
@@ -423,14 +426,16 @@ static HRESULT STDMETHODCALLTYPE h_CreateTex2D(ID3D10Device *dev, const D3D10_TE
         }
         if (ntmp) init = fixed;
     }
+    BOOL hd = d && bb && !g_inFx && hd_try(dev, d, init, out);      /* v4.46: outside our lock, it reads a file */
     LOCK();                                   /* loader threads create textures while the render thread reads the list */
     int before = g_ndepth;
-    HRESULT hr = h_CreateTex2D_inner(dev, d, init, out);
+    HRESULT hr = hd ? S_OK : h_CreateTex2D_inner(dev, d, init, out);
     UNLOCK();
     for (int i = 0; i < ntmp; i++) free(tmp[i]);
     if (SUCCEEDED(hr) && out && *out && g_ndepth == before) forget_texture(*out);
     if (SUCCEEDED(hr) && d && bb && d->ArraySize == 1 && !(d->BindFlags & D3D10_BIND_RENDER_TARGET)) {   /* v4.40: all compressed game textures, also ones filled after creation */
-        UINT m = d->Width > d->Height ? d->Width : d->Height;
+        D3D10_TEXTURE2D_DESC got = *d; if (hd) ID3D10Texture2D_GetDesc(*out, &got);
+        UINT m = got.Width > got.Height ? got.Width : got.Height;
         InterlockedIncrement(&g_texSize[m >= 4096 ? 0 : m >= 2048 ? 1 : m >= 1024 ? 2 : m >= 512 ? 3 : 4]);
     }
     return hr;
@@ -544,12 +549,13 @@ static volatile LONG g_pomDraws, g_bumpDraws, g_ggxDraws, g_fmtBC1, g_fmtBC3, g_
 static int ps_kind_of(const void *code, SIZE_T len)
 {
     const uint32_t *w = (const uint32_t *)code; SIZE_T n = len / 4;
-    int pom = 0, fade = 0, bump = 0, ggx = 0;
+    int pom = 0, fade = 0, bump = 0, ggx = 0, g14a = 0, g14b = 0;
     for (SIZE_T i = 0; i < n; i++) {
         uint32_t v = w[i];
-        if (v == 0xbccccccdu || v == 0xbd4ccccdu) pom = 1; else if (v == 0xbd088889u || v == 0xbca3d70au) fade = 1;   /* v10 2.5 cm / 30 m, v13 5 cm / 50 m */ else if (v == 0x3ac49ba6u) bump = 1; else if (v == 0xc1147ae1u) ggx = 1;
+        if (v == 0xbccccccdu || v == 0xbd4ccccdu) pom = 1; else if (v == 0xbd088889u || v == 0xbca3d70au || v == 0xbcb60b61u) fade = 1;   /* v10 2.5 cm / 30 m, v13 5 cm / 50 m, v14 45 m */ else if (v == 0x3ac49ba6u) bump = 1; else if (v == 0xc1147ae1u) ggx = 1;
+        else if (v == 0x3e2aaaabu) g14a = 1; else if (v == 0x38d1b717u) g14b = 1;                       /* v14 GGX: 1/6 and 1e-4 */
     }
-    return (pom && fade ? PSK_POM : 0) | (bump && fade ? PSK_BUMP : 0) | (ggx ? PSK_GGX : 0);
+    return (pom && fade ? PSK_POM : 0) | (bump && fade ? PSK_BUMP : 0) | (ggx || (g14a && g14b) ? PSK_GGX : 0);
 }
 static void psk_insert(void *ps, int kind)
 {
@@ -663,7 +669,9 @@ static PFN_CreateBuffer o_CreateBuffer;
 static PFN_BufMap o_BufMap; static PFN_BufUnmap o_BufUnmap;
 
 #define CB_SLOTS 4096
-typedef struct { ID3D10Buffer *buf; UINT size; void *mapped; float data[128]; } CBShadow;
+/* v4.46: the game writes into `stage` (normal memory) and Unmap copies it on. Reading the driver's mapped memory back was very
+   slow: DXVK keeps small dynamic buffers in video memory, so every read crossed the PCIe bus, thousands of times a frame. */
+typedef struct { __attribute__((aligned(16))) float stage[128]; float data[128]; ID3D10Buffer *buf; UINT size; void *mapped; BOOL staged; } CBShadow;
 static CBShadow *g_cbs;                        /* open-addressing hash table keyed by buffer pointer */
 static ID3D10Buffer *volatile g_vsCB1, *volatile g_psCB0;   /* device state, shared by all threads */
 
@@ -683,7 +691,9 @@ static HRESULT STDMETHODCALLTYPE h_BufMap(ID3D10Buffer *b, D3D10_MAP t, UINT f, 
 {
     HRESULT hr = o_BufMap(b, t, f, pp);
     if (SUCCEEDED(hr) && pp && (t == D3D10_MAP_WRITE_DISCARD || t == D3D10_MAP_WRITE || t == D3D10_MAP_READ_WRITE)) {
-        LOCK(); CBShadow *e = cb_find(b, FALSE); if (e) e->mapped = *pp; UNLOCK();
+        LOCK(); CBShadow *e = cb_find(b, FALSE);
+        if (e && e->size) { e->mapped = *pp; e->staged = t == D3D10_MAP_WRITE_DISCARD && e->size <= 512; if (e->staged) *pp = e->stage; }
+        UNLOCK();
     }
     return hr;
 }
@@ -691,7 +701,11 @@ static void STDMETHODCALLTYPE h_BufUnmap(ID3D10Buffer *b)
 {
     LOCK();
     CBShadow *e = cb_find(b, FALSE);
-    if (e && e->mapped) { memcpy(e->data, e->mapped, e->size < 512 ? e->size : 512); e->mapped = NULL; }
+    if (e && e->mapped) {
+        if (e->staged) { memcpy(e->mapped, e->stage, e->size); memcpy(e->data, e->stage, e->size); }
+        else memcpy(e->data, e->mapped, e->size < 512 ? e->size : 512);
+        e->mapped = NULL; e->staged = FALSE;
+    }
     UNLOCK();
     o_BufUnmap(b);
 }
@@ -700,11 +714,11 @@ static HRESULT STDMETHODCALLTYPE h_CreateBuffer(ID3D10Device *dev, const D3D10_B
     HRESULT hr = o_CreateBuffer(dev, d, init, out);
     if (SUCCEEDED(hr) && out && *out && d) {
         LOCK();
-        if (!g_cbs) g_cbs = (CBShadow *)calloc(CB_SLOTS, sizeof(CBShadow));
+        if (!g_cbs) g_cbs = (CBShadow *)VirtualAlloc(NULL, CB_SLOTS * sizeof(CBShadow), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);   /* page-aligned: the game copies with SSE */
         CBShadow *old = cb_find(*out, FALSE);
         if ((d->BindFlags & D3D10_BIND_CONSTANT_BUFFER) && d->ByteWidth <= 512) {
             CBShadow *e = old ? old : cb_find(*out, TRUE);
-            if (e) { e->size = d->ByteWidth; e->mapped = NULL; memset(e->data, 0, sizeof e->data);
+            if (e) { e->size = d->ByteWidth; e->mapped = NULL; e->staged = FALSE; memset(e->data, 0, sizeof e->data);
                      if (init && init->pSysMem) memcpy(e->data, init->pSysMem, d->ByteWidth); }
             if (!o_BufMap) {           /* every buffer shares one vtable: hook Map/Unmap once */
                 void *p;
@@ -1161,6 +1175,7 @@ static void hook_device(ID3D10Device *dev)
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreatePixelShader), (void *)h_CreatePS))) o_CreatePS = (PFN_CreatePS)p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateVertexShader), (void *)h_CreateVS))) o_CreateVS = (PFN_CreateVS)p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateDepthStencilView), (void *)h_CreateDSV))) o_CreateDSV = (PFN_CreateDSV)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateShaderResourceView), (void *)h_CreateSRV))) o_CreateSRV = (PFN_CreateSRV)p;
     if (cfg.camLink)
         if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateBuffer), (void *)h_CreateBuffer))) o_CreateBuffer = (PFN_CreateBuffer)p;
     g_dev = dev; g_devVt = *(void ***)dev;
@@ -1425,6 +1440,7 @@ static BOOL fx_init(IDXGISwapChain *sc)
 }
 
 /* ================================================================== passes */
+static void gq_pass(int ps);
 static void run_pass(int ps, int n_rt, ID3D10RenderTargetView **rtv, UINT w, UINT h, int n_srv, ID3D10ShaderResourceView **srv)
 {
     ID3D10ShaderResourceView *nul[10] = {0};
@@ -1435,6 +1451,7 @@ static void run_pass(int ps, int n_rt, ID3D10RenderTargetView **rtv, UINT w, UIN
     ID3D10Device_PSSetShaderResources(fx.dev, 0, n_srv, srv);
     if (ps == PS_FINAL && fx.lutSRV) ID3D10Device_PSSetShaderResources(fx.dev, 7, 1, &fx.lutSRV);   /* colour grading LUT */
     ID3D10Device_Draw(fx.dev, 3, 0);
+    gq_pass(ps);
 }
 static void set_common_state(void)
 {
@@ -1765,7 +1782,8 @@ static void fx_render(IDXGISwapChain *sc)
    it); when the target is met again they step back up, after a hold-off that doubles each time it had to step down,
    so it settles instead of flipping. GPUBudgetMs (optional) is a hard cap on JC2FX's own GPU time. */
 #define GQ_N 6
-static struct { ID3D10Query *dis, *a, *b; int state; } g_gq[GQ_N];
+static struct { ID3D10Query *dis, *a, *b, *t[PS_COUNT]; int state, n; unsigned char ps[PS_COUNT]; } g_gq[GQ_N];
+static double g_passMs[PS_COUNT]; static unsigned g_passN;   /* since the last performance line */
 static int g_gqi, g_gqOk = -1;
 static int g_refresh; static float g_autoCap, g_workFps;   /* v4.43 frame pacing (see frame_pace) */
 static void frame_pace_decide(void);
@@ -1779,6 +1797,7 @@ static void gq_release(void)
         if (g_gq[i].dis) ID3D10Query_Release(g_gq[i].dis);
         if (g_gq[i].a) ID3D10Query_Release(g_gq[i].a);
         if (g_gq[i].b) ID3D10Query_Release(g_gq[i].b);
+        for (int k = 0; k < PS_COUNT; k++) if (g_gq[i].t[k]) { ID3D10Query_Release(g_gq[i].t[k]); g_gq[i].t[k] = NULL; }
         g_gq[i].dis = g_gq[i].a = g_gq[i].b = NULL; g_gq[i].state = 0;
     }
     g_gqi = 0; g_gqOk = -1; g_gpuMs = -1.0f;
@@ -1793,6 +1812,7 @@ static void gq_init(void)
     for (int i = 0; i < GQ_N && g_gqOk; i++)
         if (FAILED(ID3D10Device_CreateQuery(fx.dev, &qd, &g_gq[i].dis)) || FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].a)) ||
             FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].b))) g_gqOk = 0;
+    for (int i = 0; i < GQ_N && g_gqOk; i++) for (int k = 0; k < PS_COUNT; k++) if (FAILED(ID3D10Device_CreateQuery(fx.dev, &qt, &g_gq[i].t[k]))) g_gq[i].t[k] = NULL;
     if (!g_gqOk) gq_release(), g_gqOk = 0;
     logf_("frame budget: target %.0f fps, GI rays up to %d, JC2FX GPU timing %s%s", cfg.targetFps, cfg.giRays, g_gqOk ? "on" : "NOT available",
           cfg.budgetMs > 0 ? " (hard cap GPUBudgetMs on)" : "");
@@ -1806,9 +1826,13 @@ static void gq_collect(void)
         if (ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_gq[k].a, &ta, sizeof ta, D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
         if (ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_gq[k].b, &tb, sizeof tb, D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
         g_gq[k].state = 0;
+        UINT64 tp[PS_COUNT]; int np = g_gq[k].n;
+        for (int i = 0; i < np; i++) if (ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_gq[k].t[i], &tp[i], sizeof tp[i], D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) np = 0;
         if (dj.Disjoint || !dj.Frequency || tb < ta) continue;
         float ms = (float)((double)(tb - ta) * 1000.0 / (double)dj.Frequency);
         if (ms > 100.0f) continue;
+        for (int i = 0; i < np; i++) { UINT64 from = i ? tp[i - 1] : ta; if (tp[i] >= from) g_passMs[g_gq[k].ps[i]] += (double)(tp[i] - from) * 1000.0 / (double)dj.Frequency; }
+        g_passN++;
         g_gpuMs = g_gpuMs < 0 ? ms : g_gpuMs * 0.9f + ms * 0.1f;
         if (ms > g_gpuMsMax) g_gpuMsMax = ms;
     }
@@ -1820,7 +1844,13 @@ static void gq_begin(void)
     if (g_gq[g_gqi].state != 0) return;              /* still in flight: skip timing this frame */
     ID3D10Asynchronous_Begin((ID3D10Asynchronous *)g_gq[g_gqi].dis);
     ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].a);
-    g_gq[g_gqi].state = 1;
+    g_gq[g_gqi].state = 1; g_gq[g_gqi].n = 0;
+}
+static void gq_pass(int ps)                         /* after a pass: when did the GPU get here */
+{
+    if (!g_gqOk || g_gq[g_gqi].state != 1 || g_gq[g_gqi].n >= PS_COUNT || !g_gq[g_gqi].t[g_gq[g_gqi].n]) return;
+    int n = g_gq[g_gqi].n++; g_gq[g_gqi].ps[n] = (unsigned char)ps;
+    ID3D10Asynchronous_End((ID3D10Asynchronous *)g_gq[g_gqi].t[n]);
 }
 static void gq_end(void)
 {
@@ -1937,7 +1967,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
         if (!g_lockTex && cfg.depthFallback && fx.effects && cfg.mode == 2 && fx.frames > 300) {
             DepthTex *md = main_depth();
             if (md) {
-                if (!g_fbUsed && !g_fbLogged) logf_("scene depth: draw tracking found no scene pass - reading the screen-sized depth buffer at Present");
+                static BOOL said; if (!said) said = TRUE, logf_("scene depth: draw tracking found no scene pass - reading the screen-sized depth buffer at Present");
                 depth_snapshot(md); g_fbUsed = TRUE;
                 fb_check();
                 g_snapValid = g_fbValid;
@@ -2116,7 +2146,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
                 static LONG lastPom, lastBump, lastGgx;
                 LONG pd = g_pomDraws - lastPom, bd = g_bumpDraws - lastBump, gd = g_ggxDraws - lastGgx;
                 lastPom = g_pomDraws; lastBump = g_bumpDraws; lastGgx = g_ggxDraws;
-                logf_("shader log: the game created %ld pixel shaders since JC2FX hooked the device; Engine Remaster v10 shaders among them: "
+                logf_("shader log: the game created %ld pixel shaders since JC2FX hooked the device; Engine Remaster shaders among them: "
                       "parallax %ld, generated normals %ld, GGX %ld%s", g_psCreated, g_psPom, g_psBump, g_psGgx,
                       g_psCreated == 0 ? " (no shader creation seen yet - if this stays 0, the game created them before the hook)" :
                       (g_psPom + g_psBump + g_psGgx) == 0 ? " -> the game is NOT running the Engine Remaster shaders (see RemasterCheck in JC2Mod.log for which DX10_Shaders_F.shader_bundle is in the game folder)" : "");
@@ -2426,8 +2456,31 @@ typedef HRESULT (STDMETHODCALLTYPE *PFN_Resize)(IDXGISwapChain *, UINT, UINT, UI
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSC)(IDXGIFactory *, IUnknown *, DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
 static PFN_Present o_Present; static PFN_Resize o_Resize; static PFN_CreateSC o_CreateSC;
 
+/* v4.46: one line every 10 s that says where the time goes */
+static double g_pmsFx, g_pmsMod, g_pmsPace, g_pmsPresent;
+static double qpc_ms(LARGE_INTEGER a, LARGE_INTEGER b) { static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f); return (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart; }
+static void perf_line(void)
+{
+    static LARGE_INTEGER start, prev; static unsigned n, slow; static double worst; static LONG lp, lg; static unsigned ld;
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (!start.QuadPart) { start = prev = now; return; }
+    double ft = qpc_ms(prev, now), t = qpc_ms(start, now); prev = now; n++; if (ft > worst) worst = ft; if (ft > 25.0) slow++;
+    if (t < 10000.0) return;
+    static const char *nm[PS_COUNT] = { "prepare", "gi", "refl", "temporal", "store", "den1", "den2", "den3", "composite", "tint", "glare", "adapt", "final", "shafts", "aa", "depth" };
+    char ps[400]; int o = 0; ps[0] = 0;
+    for (int i = 0; i < PS_COUNT && g_passN; i++) { double m = g_passMs[i] / g_passN; if (m >= 0.02 && o < 360) o += snprintf(ps + o, sizeof ps - o, " %s %.2f", nm[i], m); }
+    logf_("performance: %.1f fps (worst frame %.0f ms, %u over 25 ms); per frame: JC2FX cpu %.2f ms, JC2Mod %.2f ms, pacing wait %.2f ms, present %.2f ms, JC2FX gpu %.2f ms [%s ]; "
+          "%.0f draws, relief %.0f, GGX %.0f; video memory %ld of %ld MB; HD textures: %ld replaced of %ld recognised of %ld seen, +%ld MB, %ld with new height maps",
+          n * 1000.0 / t, worst, slow, g_pmsFx / n, g_pmsMod / n, g_pmsPace / n, g_pmsPresent / n, g_gpuMs < 0 ? 0.0 : g_gpuMs, ps,
+          (double)(g_dbg.draws - ld) / n, (double)(g_pomDraws - lp) / n, (double)(g_ggxDraws - lg) / n, g_vramUse, g_vramBudget,
+          g_hdDone, g_hdMatch, g_hdSeen, (long)(g_hdExtra >> 20), g_hdHeights);
+    if (g_hdNoRoom || g_hdSmaller || g_hdFail) logf_("  HD textures: %ld loaded one size smaller and %ld left out to stay inside video memory, %ld failed", g_hdSmaller, g_hdNoRoom, g_hdFail);
+    ld = g_dbg.draws; lp = g_pomDraws; lg = g_ggxDraws; start = now; n = slow = 0; worst = 0;
+    g_pmsFx = g_pmsMod = g_pmsPace = g_pmsPresent = 0; memset(g_passMs, 0, sizeof g_passMs); g_passN = 0;
+}
 static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
+    LARGE_INTEGER q0, q1; perf_line();
     if (fx.frames < 3 || fx.frames % 3600 == 0) {
         logf_("Present #%llu", fx.frames);
         {   /* v4.26 boot timing: how long since JC2FX loaded, and how much of it was the driver compiling game shaders */
@@ -2441,19 +2494,26 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT f
         g_devVt = *(void ***)g_dev;
         hook_draw_methods(g_devVt, "device switched function table");
     }
+    if (g_dev) vram_poll(g_dev);
+    QueryPerformanceCounter(&q0);
     if (!g_safeMode) fx_render(sc);
     else if (fx.frames == 0) logf_("JC2Mod SAFE MODE: JC2FX effects stay off this session (see JC2Mod.log)");
+    QueryPerformanceCounter(&q1); g_pmsFx += qpc_ms(q0, q1);
     if (g_onFrame) {   /* v4.42: JC2Mod plugins, once per frame, with the real frame time */
         static LARGE_INTEGER last; LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
         float dt = last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) / (double)f.QuadPart) : 0.0f;
         last = now;
         if (dt > 1.0f) dt = 1.0f;
         g_onFrame(dt);
+        QueryPerformanceCounter(&q0); g_pmsMod += qpc_ms(q1, q0);
     }
     probe_present();
     fx.frames++; g_frameNo++; cam.tries = 0;
-    frame_pace(sync);
-    return o_Present(sc, sync, flags);
+    QueryPerformanceCounter(&q0); frame_pace(sync);
+    QueryPerformanceCounter(&q1); g_pmsPace += qpc_ms(q0, q1);
+    HRESULT hr = o_Present(sc, sync, flags);
+    QueryPerformanceCounter(&q0); g_pmsPresent += qpc_ms(q1, q0);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE h_Resize(IDXGISwapChain *sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl)
@@ -2540,7 +2600,7 @@ static void load_jc2mod(void)
     {
         unsigned (*safe)(void) = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_safe_mode");
         g_safeMode = safe && safe();
-        if (g_safeMode) { g_getState = NULL; g_getLights = NULL; logf_("JC2Mod is in SAFE MODE: JC2FX effects off this session"); }
+        if (g_safeMode) { g_getState = NULL; g_getLights = NULL; cfg.hdBudget = 0; logf_("JC2Mod is in SAFE MODE: JC2FX effects and HD packs off this session"); }
     }
     logf_("JC2Mod.dll loaded%s (see JC2Mod.log)", start ? " and started" : "");
 }
@@ -2668,7 +2728,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.45 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.46 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
