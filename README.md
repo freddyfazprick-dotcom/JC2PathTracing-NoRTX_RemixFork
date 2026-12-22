@@ -106,3 +106,10 @@ the log is in `Documents\JC2FX.log`.
 - **Budget**: GI rays never drop below 2 for the frame rate, and only drop when JC2FX is a measured quarter of the frame.
 - **Frame pacing** (`FrameCap`): even presentation intervals (high-resolution timer + spin); auto picks an even divisor
   of the refresh rate. SensorNoise now defaults to 0.
+
+## v4.44 - scene probe (F9)
+Captures one frame as 3D geometry, the first step toward world-space path tracing. After each game draw, the draw is
+replayed with the game's own vertex shader feeding stream output (no pixels or depth written), so the exact transformed
+triangles are saved whatever the vertex format. `JC2FX_scene_NNN.bin` holds the draws, their vertex constants and the
+triangles; the log has a summary with the world-space bounds. JC2Mod 1.1 saves the game's render blocks for the same
+frame (`JC2Mod_scene_NNN.bin`). The first probe also logs whether the driver offers Vulkan ray tracing.

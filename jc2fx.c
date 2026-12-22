@@ -513,6 +513,28 @@ static void STDMETHODCALLTYPE h_OMSetRT_B(ID3D10Device *dev, UINT n, ID3D10Rende
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreatePS)(ID3D10Device *, const void *, SIZE_T, ID3D10PixelShader **);
 typedef void (STDMETHODCALLTYPE *PFN_PSSet)(ID3D10Device *, ID3D10PixelShader *);
 static PFN_CreatePS o_CreatePS;
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateVS)(ID3D10Device *, const void *, SIZE_T, ID3D10VertexShader **);
+static PFN_CreateVS o_CreateVS;
+/* v4.44: keep each game vertex shader's bytecode, so the scene probe can run it again with stream output */
+typedef struct { ID3D10VertexShader *vs; void *code; SIZE_T len; ID3D10GeometryShader *so; } VSCode;
+#define VS_MAX 4096
+static VSCode g_vsc[VS_MAX]; static int g_nvsc;
+static HRESULT STDMETHODCALLTYPE h_CreateVS(ID3D10Device *dev, const void *code, SIZE_T len, ID3D10VertexShader **out)
+{
+    HRESULT hr = o_CreateVS(dev, code, len, out);
+    if (SUCCEEDED(hr) && out && *out && code && len && len < (1u << 20)) {
+        LOCK();
+        VSCode *e = NULL;
+        for (int i = 0; i < g_nvsc; i++) if (g_vsc[i].vs == *out) { e = &g_vsc[i]; break; }   /* address reused */
+        if (!e && g_nvsc < VS_MAX) e = &g_vsc[g_nvsc++];
+        if (e) {
+            void *c = malloc(len);
+            if (c) { memcpy(c, code, len); free(e->code); e->code = c; e->len = len; e->vs = *out; e->so = NULL; }
+        }
+        UNLOCK();
+    }
+    return hr;
+}
 #define o_PSSet ((PFN_PSSet)g_o[S_PSSET])
 enum { PSK_POM = 1, PSK_BUMP = 2, PSK_GGX = 4 };
 static struct { void *volatile ps; volatile int kind; } g_psk[4096];
@@ -609,16 +631,19 @@ static void count_draw(void)
         }
     }
 }
-static void h_DrawIndexed_impl(ID3D10Device *dev, UINT c, UINT s, INT b, PFN_DrawIndexed orig_) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); orig_(dev, c, s, b); }
+/* v4.44 scene probe (F9): see probe_draw below */
+static volatile LONG g_probeOn;
+static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig);
+static void h_DrawIndexed_impl(ID3D10Device *dev, UINT c, UINT s, INT b, PFN_DrawIndexed orig_) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); orig_(dev, c, s, b); if (g_probeOn && !g_inFx) probe_draw(dev, 0, c, 1, s, b, 0, (void *)orig_); }
 static void STDMETHODCALLTYPE h_DrawIndexed(ID3D10Device *dev, UINT c, UINT s, INT b) { if (t_inB) { o_DrawIndexed(dev, c, s, b); return; } h_DrawIndexed_impl(dev, c, s, b, o_DrawIndexed); }
 static void STDMETHODCALLTYPE h_DrawIndexed_B(ID3D10Device *dev, UINT c, UINT s, INT b) { t_inB++; h_DrawIndexed_impl(dev, c, s, b, (PFN_DrawIndexed)g_o[S_DRAWIDX_B]); t_inB--; }
-static void h_Draw_impl(ID3D10Device *dev, UINT c, UINT s, PFN_Draw orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, c, s); }
+static void h_Draw_impl(ID3D10Device *dev, UINT c, UINT s, PFN_Draw orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, c, s); if (g_probeOn && !g_inFx) probe_draw(dev, 1, c, 1, s, 0, 0, (void *)orig_); }
 static void STDMETHODCALLTYPE h_Draw(ID3D10Device *dev, UINT c, UINT s) { if (t_inB) { o_Draw(dev, c, s); return; } h_Draw_impl(dev, c, s, o_Draw); }
 static void STDMETHODCALLTYPE h_Draw_B(ID3D10Device *dev, UINT c, UINT s) { t_inB++; h_Draw_impl(dev, c, s, (PFN_Draw)g_o[S_DRAW_B]); t_inB--; }
-static void h_DrawIdxInst_impl(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst, PFN_DrawIdxInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, ic, n, si, bv, sinst); }
+static void h_DrawIdxInst_impl(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst, PFN_DrawIdxInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, ic, n, si, bv, sinst); if (g_probeOn && !g_inFx) probe_draw(dev, 2, ic, n, si, bv, sinst, (void *)orig_); }
 static void STDMETHODCALLTYPE h_DrawIdxInst(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { if (t_inB) { o_DrawIdxInst(dev, ic, n, si, bv, sinst); return; } h_DrawIdxInst_impl(dev, ic, n, si, bv, sinst, o_DrawIdxInst); }
 static void STDMETHODCALLTYPE h_DrawIdxInst_B(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { t_inB++; h_DrawIdxInst_impl(dev, ic, n, si, bv, sinst, (PFN_DrawIdxInst)g_o[S_DIDXINST_B]); t_inB--; }
-static void h_DrawInst_impl(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst, PFN_DrawInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, vc, n, sv, sinst); }
+static void h_DrawInst_impl(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst, PFN_DrawInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, vc, n, sv, sinst); if (g_probeOn && !g_inFx) probe_draw(dev, 3, vc, n, sv, 0, sinst, (void *)orig_); }
 static void STDMETHODCALLTYPE h_DrawInst(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { if (t_inB) { o_DrawInst(dev, vc, n, sv, sinst); return; } h_DrawInst_impl(dev, vc, n, sv, sinst, o_DrawInst); }
 static void STDMETHODCALLTYPE h_DrawInst_B(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { t_inB++; h_DrawInst_impl(dev, vc, n, sv, sinst, (PFN_DrawInst)g_o[S_DINST_B]); t_inB--; }
 
@@ -1134,6 +1159,7 @@ static void hook_device(ID3D10Device *dev)
     void *p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateTexture2D), (void *)h_CreateTex2D))) o_CreateTex2D = (PFN_CreateTex2D)p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreatePixelShader), (void *)h_CreatePS))) o_CreatePS = (PFN_CreatePS)p;
+    if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateVertexShader), (void *)h_CreateVS))) o_CreateVS = (PFN_CreateVS)p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateDepthStencilView), (void *)h_CreateDSV))) o_CreateDSV = (PFN_CreateDSV)p;
     if (cfg.camLink)
         if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateBuffer), (void *)h_CreateBuffer))) o_CreateBuffer = (PFN_CreateBuffer)p;
@@ -2118,6 +2144,225 @@ static void fx_render_inner(IDXGISwapChain *sc)
 }
 
 /* ================================================================== swap chain + factory hooks */
+/* ================================================================== v4.44 scene probe (F9)
+   Step 1 of the world-space path tracer: prove that the whole 3D scene can be captured live without touching the game.
+   F9 arms it; the next frame, after every game draw, the draw is replayed once with the game's own vertex shader
+   feeding stream output (no pixels written: pixel shader off, depth test/write off), so the exact transformed
+   positions of every triangle are captured whatever JC2's packed vertex formats are. With the frame's
+   view-projection (engine link) they go back to world space. Each draw's state (buffers, shader, render target,
+   the vertex shader's constant buffers = per-object data) is recorded too. Output: JC2FX_scene_NNN.bin, a summary
+   in JC2FX.log, and JC2Mod's render-block dump for the same frame (jc2mod_scene_probe). Read-only for the game. */
+typedef unsigned (*PFN_SceneProbe)(unsigned);
+static PFN_SceneProbe g_sceneProbe;
+typedef struct {
+    unsigned kind, topo, count, inst, start, base, startInst;
+    unsigned vs, gs, vb0, stride0, off0, ib, ibFmt, ibOff, dsv, rtv0, rtW, rtH;
+    unsigned soFirst, soCount, flags;           /* flags: 1 = captured, 2 = own GS bound (skipped), 4 = no bytecode, 8 = SO full */
+    float cb[3][128];                           /* VS constant buffers 0-2 as the game last wrote them */
+} ProbeDraw;
+#define PROBE_DRAWS 12000
+#define PROBE_SO_BYTES (128u << 20)   /* 2.8 M triangles */
+static ProbeDraw *g_pd; static unsigned g_npd, g_soVerts, g_probeIdx, g_probeDropped;
+static ID3D10Buffer *g_soBuf; static ID3D10Query *g_soQ; static ID3D10DepthStencilState *g_dsOff;
+
+static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig)
+{
+    if (!g_pd || g_npd >= PROBE_DRAWS) { g_probeDropped++; return; }
+    static LONG busy; if (InterlockedExchange(&busy, 1)) return;     /* the replay itself must not be recorded */
+    ProbeDraw *r = &g_pd[g_npd++]; memset(r, 0, sizeof *r);
+    r->kind = (unsigned)kind; r->count = a; r->inst = b; r->start = c; r->base = (unsigned)d; r->startInst = e;
+    D3D10_PRIMITIVE_TOPOLOGY tp; ID3D10Device_IAGetPrimitiveTopology(dev, &tp); r->topo = (unsigned)tp;
+    ID3D10VertexShader *vs = NULL; ID3D10Device_VSGetShader(dev, &vs); r->vs = (unsigned)(uintptr_t)vs;
+    ID3D10GeometryShader *gs = NULL; ID3D10Device_GSGetShader(dev, &gs); r->gs = (unsigned)(uintptr_t)gs;
+    ID3D10Buffer *vb = NULL; UINT st = 0, of = 0; ID3D10Device_IAGetVertexBuffers(dev, 0, 1, &vb, &st, &of);
+    r->vb0 = (unsigned)(uintptr_t)vb; r->stride0 = st; r->off0 = of; if (vb) ID3D10Buffer_Release(vb);
+    ID3D10Buffer *ib = NULL; DXGI_FORMAT ifmt = 0; UINT ioff = 0; ID3D10Device_IAGetIndexBuffer(dev, &ib, &ifmt, &ioff);
+    r->ib = (unsigned)(uintptr_t)ib; r->ibFmt = (unsigned)ifmt; r->ibOff = ioff; if (ib) ID3D10Buffer_Release(ib);
+    ID3D10RenderTargetView *rtv = NULL; ID3D10DepthStencilView *dsv = NULL; ID3D10Device_OMGetRenderTargets(dev, 1, &rtv, &dsv);
+    r->rtv0 = (unsigned)(uintptr_t)rtv; r->dsv = (unsigned)(uintptr_t)dsv;
+    if (rtv) {
+        ID3D10Resource *res = NULL; ID3D10RenderTargetView_GetResource(rtv, &res);
+        if (res) { D3D10_TEXTURE2D_DESC td; ID3D10Texture2D_GetDesc((ID3D10Texture2D *)res, &td); r->rtW = td.Width; r->rtH = td.Height; ID3D10Resource_Release(res); }
+        ID3D10RenderTargetView_Release(rtv);
+    }
+    if (dsv) ID3D10DepthStencilView_Release(dsv);
+    ID3D10Buffer *cbs[3] = { 0 }; ID3D10Device_VSGetConstantBuffers(dev, 0, 3, cbs);
+    LOCK();
+    for (int i = 0; i < 3; i++) if (cbs[i]) { CBShadow *sh = cb_find(cbs[i], FALSE); if (sh && sh->size) memcpy(r->cb[i], sh->data, sizeof r->cb[i]); }
+    UNLOCK();
+    for (int i = 0; i < 3; i++) if (cbs[i]) ID3D10Buffer_Release(cbs[i]);
+    /* stream-output replay (triangle lists and strips, no game geometry shader) */
+    unsigned per = tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST ? a : tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && a >= 3 ? (a - 2) * 3 : 0;
+    unsigned verts = per * (kind >= 2 ? b : 1);
+    VSCode *vc = NULL;
+    if (vs) { LOCK(); for (int i = 0; i < g_nvsc; i++) if (g_vsc[i].vs == vs) { vc = &g_vsc[i]; break; } UNLOCK(); }
+    if (gs) r->flags |= 2; else if (!vc) r->flags |= 4;
+    else if ((unsigned long long)(g_soVerts + verts) * 16 > PROBE_SO_BYTES) r->flags |= 8;
+    else if (verts && g_soBuf && g_dsOff) {
+        if (!vc->so) {
+            D3D10_SO_DECLARATION_ENTRY decl = { "SV_POSITION", 0, 0, 4, 0 };
+            if (FAILED(ID3D10Device_CreateGeometryShaderWithStreamOutput(dev, vc->code, vc->len, &decl, 1, 16, &vc->so))) vc->so = NULL;
+        }
+        if (vc->so) {
+            ID3D10PixelShader *ps = NULL; ID3D10Device_PSGetShader(dev, &ps);
+            ID3D10DepthStencilState *dss = NULL; UINT sref = 0; ID3D10Device_OMGetDepthStencilState(dev, &dss, &sref);
+            UINT soff = g_soVerts * 16;
+            ID3D10Device_SOSetTargets(dev, 1, &g_soBuf, &soff);
+            ID3D10Device_GSSetShader(dev, vc->so);
+            o_PSSet(dev, NULL);
+            ID3D10Device_OMSetDepthStencilState(dev, g_dsOff, 0);
+            switch (kind) {
+                case 0: ((PFN_DrawIndexed)orig)(dev, a, c, d); break;
+                case 1: ((PFN_Draw)orig)(dev, a, c); break;
+                case 2: ((PFN_DrawIdxInst)orig)(dev, a, b, c, d, e); break;
+                default: ((PFN_DrawInst)orig)(dev, a, b, c, e); break;
+            }
+            ID3D10Buffer *none = NULL; UINT z = 0; ID3D10Device_SOSetTargets(dev, 1, &none, &z);
+            ID3D10Device_GSSetShader(dev, NULL);
+            o_PSSet(dev, ps); if (ps) ID3D10PixelShader_Release(ps);
+            ID3D10Device_OMSetDepthStencilState(dev, dss, sref); if (dss) ID3D10DepthStencilState_Release(dss);
+            r->soFirst = g_soVerts; r->soCount = verts; r->flags |= 1; g_soVerts += verts;
+        }
+    }
+    if (vs) ID3D10VertexShader_Release(vs);
+    if (gs) ID3D10GeometryShader_Release(gs);
+    InterlockedExchange(&busy, 0);
+}
+
+/* v4.44: does this driver offer Vulkan ray tracing (what RTX Remix's path tracer needs)? Asked once, on a thread. */
+typedef struct { unsigned sType; const void *pNext; const char *app; unsigned appVer; const char *eng; unsigned engVer, api; } VkAppInfo_;
+typedef struct { unsigned sType; const void *pNext; unsigned flags; const VkAppInfo_ *app; unsigned nl; const char *const *l; unsigned ne; const char *const *e; } VkInstInfo_;
+typedef struct { char name[256]; unsigned ver; } VkExtProp_;
+static DWORD WINAPI vk_rt_check(void *unused)
+{
+    HMODULE vk = LoadLibraryA("vulkan-1.dll");
+    if (!vk) { logf_("ray tracing check: no Vulkan loader"); return 0; }
+    typedef int (WINAPI *CI)(const VkInstInfo_ *, const void *, void **);
+    typedef void (WINAPI *DI)(void *, const void *);
+    typedef int (WINAPI *EP)(void *, unsigned *, void **);
+    typedef void (WINAPI *GP)(void *, void *);
+    typedef int (WINAPI *EE)(void *, const char *, unsigned *, VkExtProp_ *);
+    typedef void *(WINAPI *GIPA)(void *, const char *);
+    GIPA gipa = (GIPA)(void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
+    CI ci = (CI)(void *)GetProcAddress(vk, "vkCreateInstance");
+    if (!gipa || !ci) { logf_("ray tracing check: Vulkan loader incomplete"); return 0; }
+    VkAppInfo_ ai = { 0, NULL, "JC2FX probe", 1, "JC2FX", 1, (1u << 22) | (2u << 12) };   /* Vulkan 1.2 */
+    VkInstInfo_ ii = { 1, NULL, 0, &ai, 0, NULL, 0, NULL };
+    void *inst = NULL;
+    if (ci(&ii, NULL, &inst) != 0 || !inst) { logf_("ray tracing check: vkCreateInstance failed"); return 0; }
+    EP ep = (EP)gipa(inst, "vkEnumeratePhysicalDevices"); GP gp = (GP)gipa(inst, "vkGetPhysicalDeviceProperties");
+    EE ee = (EE)gipa(inst, "vkEnumerateDeviceExtensionProperties"); DI di = (DI)gipa(inst, "vkDestroyInstance");
+    void *pd[8]; unsigned n = 8;
+    if (ep && gp && ee && ep(inst, &n, pd) >= 0) {
+        for (unsigned i = 0; i < n && i < 8; i++) {
+            unsigned char props[1024]; memset(props, 0, sizeof props); gp(pd[i], props);
+            unsigned ne = 0; ee(pd[i], NULL, &ne, NULL);
+            VkExtProp_ *ex = (VkExtProp_ *)calloc(ne ? ne : 1, sizeof *ex);
+            BOOL as = FALSE, rq = FALSE, rtp = FALSE;
+            if (ex && ee(pd[i], NULL, &ne, ex) >= 0)
+                for (unsigned k = 0; k < ne; k++) {
+                    if (!strcmp(ex[k].name, "VK_KHR_acceleration_structure")) as = TRUE;
+                    if (!strcmp(ex[k].name, "VK_KHR_ray_query")) rq = TRUE;
+                    if (!strcmp(ex[k].name, "VK_KHR_ray_tracing_pipeline")) rtp = TRUE;
+                }
+            free(ex);
+            logf_("ray tracing check: %s - acceleration structures %s, ray query %s, ray tracing pipeline %s -> %s",
+                  (const char *)props + 20, as ? "YES" : "no", rq ? "YES" : "no", rtp ? "YES" : "no",
+                  as && (rq || rtp) ? "the driver offers hardware-API ray tracing (Remix-style tracing could run, speed unknown)"
+                                    : "no Vulkan ray tracing: our own compute-shader tracer is the way on this GPU");
+        }
+    }
+    if (di) di(inst, NULL);
+    return 0;
+}
+
+static void probe_present(void)
+{
+    static BOOL f9Was, armed;
+    BOOL f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+    if (f9 && !f9Was && !g_probeOn) armed = TRUE;
+    f9Was = f9;
+    ID3D10Device *dev = g_dev;
+    if (g_probeOn && dev) {                                           /* the probe frame just ended: write it out */
+        g_probeOn = 0;
+        D3D10_QUERY_DATA_SO_STATISTICS sost; memset(&sost, 0, sizeof sost);
+        if (g_soQ) {
+            ID3D10Asynchronous_End((ID3D10Asynchronous *)g_soQ);
+            for (int k = 0; k < 2000 && ID3D10Asynchronous_GetData((ID3D10Asynchronous *)g_soQ, &sost, sizeof sost, 0) != S_OK; k++) Sleep(0);
+        }
+        char path[MAX_PATH]; snprintf(path, sizeof path, "%s\\JC2FX_scene_%03u.bin", g_dir, g_probeIdx);
+        FILE *f = fopen(path, "wb");
+        unsigned long long vbytes = (unsigned long long)g_soVerts * 16;
+        float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f }; unsigned inWorld = 0, tris = g_soVerts / 3;
+        float inv[16]; BOOL hasInv = cam.valid && inv4(cam.vp, inv);
+        if (f) {
+            unsigned hdr[8] = { 0x4E435332u /* "2SCN" */, 1, g_npd, g_soVerts, (unsigned)sizeof(ProbeDraw), (unsigned)g_frameNo, (unsigned)hasInv, 0 };
+            fwrite(hdr, 4, 8, f);
+            fwrite(cam.vp, 4, 16, f); fwrite(cam.axis, 4, 9, f); fwrite(cam.campos, 4, 3, f);
+            float camx[4] = { cam.tanHalf, cam.aspect, cam.nearZ, (float)g_bbW }; fwrite(camx, 4, 4, f);
+            fwrite(g_pd, sizeof(ProbeDraw), g_npd, f);
+            if (g_soBuf && g_soVerts) {
+                D3D10_BUFFER_DESC sd; memset(&sd, 0, sizeof sd);
+                sd.ByteWidth = (UINT)vbytes; sd.Usage = D3D10_USAGE_STAGING; sd.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+                ID3D10Buffer *stg = NULL;
+                if (SUCCEEDED(ID3D10Device_CreateBuffer(dev, &sd, NULL, &stg)) && stg) {
+                    D3D10_BOX box = { 0, 0, 0, (UINT)vbytes, 1, 1 };
+                    ID3D10Device_CopySubresourceRegion(dev, (ID3D10Resource *)stg, 0, 0, 0, 0, (ID3D10Resource *)g_soBuf, 0, &box);
+                    void *m = NULL;
+                    if (SUCCEEDED(ID3D10Buffer_Map(stg, D3D10_MAP_READ, 0, &m)) && m) {
+                        fwrite(m, 1, (size_t)vbytes, f);
+                        if (hasInv) {                                    /* main-pass world bounds, for the log */
+                            const float *v = (const float *)m;
+                            for (unsigned di = 0; di < g_npd; di++) {
+                                ProbeDraw *r = &g_pd[di];
+                                if (!(r->flags & 1) || r->rtW != g_bbW) continue;
+                                for (unsigned k = r->soFirst; k < r->soFirst + r->soCount; k += 7) {
+                                    const float *c = v + k * 4; float w[4];
+                                    for (int j = 0; j < 4; j++) w[j] = c[0] * inv[j] + c[1] * inv[4 + j] + c[2] * inv[8 + j] + c[3] * inv[12 + j];
+                                    if (fabsf(w[3]) < 1e-9f) continue;
+                                    for (int j = 0; j < 3; j++) { float x = w[j] / w[3]; if (x < mn[j]) mn[j] = x; if (x > mx[j]) mx[j] = x; }
+                                    inWorld++;
+                                }
+                            }
+                        }
+                        ID3D10Buffer_Unmap(stg);
+                    }
+                    ID3D10Buffer_Release(stg);
+                }
+            }
+            fclose(f);
+        }
+        unsigned cap = 0, own = 0, nocode = 0, full = 0, main = 0;
+        for (unsigned i = 0; i < g_npd; i++) { unsigned fl = g_pd[i].flags; cap += fl & 1; own += !!(fl & 2); nocode += !!(fl & 4); full += !!(fl & 8); main += g_pd[i].rtW == g_bbW; }
+        logf_("scene probe %03u: %u draws (%u into the screen-sized target), %u captured with stream output = %u triangles (%.1f MB); "
+              "skipped: %u with their own geometry shader, %u without bytecode, %u past the buffer, %u over the draw limit; GPU says %llu primitives written",
+              g_probeIdx, g_npd, main, cap, tris, vbytes / 1048576.0, own, nocode, full, g_probeDropped, (unsigned long long)sost.NumPrimitivesWritten);
+        if (inWorld) logf_("scene probe %03u: main-pass geometry in world space spans x %.0f..%.0f, y %.0f..%.0f, z %.0f..%.0f (camera at %.0f %.0f %.0f) -> %s",
+                           g_probeIdx, mn[0], mx[0], mn[1], mx[1], mn[2], mx[2], cam.campos[0], cam.campos[1], cam.campos[2], path);
+        else logf_("scene probe %03u: %s (no world-space check: camera link %s)", g_probeIdx, path, cam.valid ? "on" : "not captured");
+        if (g_sceneProbe) { unsigned nb = g_sceneProbe(g_probeIdx); logf_("scene probe %03u: JC2Mod found %u render blocks (JC2Mod_scene_%03u.bin)", g_probeIdx, nb, g_probeIdx); }
+        g_probeIdx++;
+        if (g_soBuf) { ID3D10Buffer_Release(g_soBuf); g_soBuf = NULL; }       /* free the 128 MB until the next probe */
+        free(g_pd); g_pd = NULL;
+        static BOOL vkDone; if (!vkDone) { vkDone = TRUE; HANDLE h = CreateThread(NULL, 0, vk_rt_check, NULL, 0, NULL); if (h) CloseHandle(h); }
+    }
+    if (armed && dev && !g_safeMode) {                               /* arm for the next frame */
+        armed = FALSE;
+        g_pd = (ProbeDraw *)calloc(PROBE_DRAWS, sizeof(ProbeDraw));
+        D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
+        bd.ByteWidth = PROBE_SO_BYTES; bd.Usage = D3D10_USAGE_DEFAULT; bd.BindFlags = D3D10_BIND_STREAM_OUTPUT;
+        if (!g_soBuf && FAILED(ID3D10Device_CreateBuffer(dev, &bd, NULL, &g_soBuf))) g_soBuf = NULL;
+        if (!g_dsOff) { D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd); ID3D10Device_CreateDepthStencilState(dev, &dd, &g_dsOff); }
+        if (!g_soQ) { D3D10_QUERY_DESC qd = { D3D10_QUERY_SO_STATISTICS, 0 }; ID3D10Device_CreateQuery(dev, &qd, &g_soQ); }
+        if (g_pd) {
+            g_npd = 0; g_soVerts = 0; g_probeDropped = 0;
+            if (g_soQ) ID3D10Asynchronous_Begin((ID3D10Asynchronous *)g_soQ);
+            logf_("scene probe %03u: armed (F9) - capturing the next frame%s", g_probeIdx, g_soBuf ? "" : " (no stream-output buffer: state only)");
+            g_probeOn = 1;
+        }
+    }
+}
+
 /* v4.43 frame pacing (Fox Engine style: a steady cadence beats a higher but uneven one). Uneven frame times on a
    fixed-refresh screen show some frames twice (judder). The pacer presents every frame at an even interval: a
    high-resolution waitable timer sleeps most of the wait, a short spin hits the exact time. FrameCap=-1 (auto) picks
@@ -2204,6 +2449,7 @@ static HRESULT STDMETHODCALLTYPE h_Present(IDXGISwapChain *sc, UINT sync, UINT f
         if (dt > 1.0f) dt = 1.0f;
         g_onFrame(dt);
     }
+    probe_present();
     fx.frames++; g_frameNo++; cam.tries = 0;
     frame_pace(sync);
     return o_Present(sc, sync, flags);
@@ -2275,6 +2521,7 @@ static void load_jc2mod(void)
     g_getState = (PFN_GetState)(void *)GetProcAddress(m, "jc2mod_get_state");   /* v4.37: JC2Mod 0.7+ game state */
     g_onFrame = (PFN_OnFrame)(void *)GetProcAddress(m, "jc2mod_on_frame");      /* v4.42: JC2Mod 1.0 plugins */
     g_getLights = (PFN_GetLights)(void *)GetProcAddress(m, "jc2mod_get_lights");  /* v4.43: game lights for GI */
+    g_sceneProbe = (PFN_SceneProbe)(void *)GetProcAddress(m, "jc2mod_scene_probe");   /* v4.44: render-block dump */
     {
         unsigned (*safe)(void) = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_safe_mode");
         g_safeMode = safe && safe();
@@ -2406,7 +2653,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.43 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.44 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();
