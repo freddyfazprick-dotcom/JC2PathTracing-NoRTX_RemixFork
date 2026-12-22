@@ -90,7 +90,7 @@ static void load_config(void)
     cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
     cfg.grain = ini_float(ini, "SensorNoise", "0");               /* v4.43: off by default - it read as grain in dark scenes */
     cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
-    cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 0, ini);
+    cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 1, ini);
     cfg.hueTM = GetPrivateProfileIntA("JC2FX", "StableColour", 1, ini);
     cfg.hueTM = GetPrivateProfileIntA("JC2FX", "ToneMapper", cfg.hueTM ? 1 : 0, ini);   /* 0 Fox filmic, 1 stable colour, 2 ACES, 3 AgX */
     if (cfg.hueTM < 0 || cfg.hueTM > 3) cfg.hueTM = 1;
@@ -1699,15 +1699,16 @@ static void window_fix(IDXGISwapChain *sc)
     MONITORINFO mi; mi.cbSize = sizeof mi;
     if (!GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) return;
     RECT m = mi.rcMonitor;
-    if (cfg.borderless && (n++ % 30) == 0) {
+    if (cfg.borderless && (n++ % 30) == 0 && !IsIconic(GetAncestor(hwnd, GA_ROOT))) {
         LONG st = GetWindowLongA(hwnd, GWL_STYLE);
         LONG want = (st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_BORDER | WS_DLGFRAME)) | WS_POPUP;
         RECT w; GetWindowRect(hwnd, &w);
         BOOL styleBad = st != want, posBad = w.left != m.left || w.top != m.top || w.right != m.right || w.bottom != m.bottom;
         if (styleBad) SetWindowLongA(hwnd, GWL_STYLE, want);
         if (styleBad || posBad) {
+            UINT keep = GetForegroundWindow() == hwnd ? 0 : SWP_NOZORDER;      /* tabbed out: do not jump over other windows */
             SetWindowPos(hwnd, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top,
-                         SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+                         SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS | keep);
             if (!logged) { logf_("window fix: borderless %ldx%ld over the whole monitor (taskbar covered)", m.right - m.left, m.bottom - m.top); logged = TRUE; }
         }
     }
@@ -1717,7 +1718,7 @@ static void window_fix(IDXGISwapChain *sc)
         if (front) {
             RECT r; GetClientRect(hwnd, &r);                        /* the picture only, not title bar or borders */
             POINT a = { r.left, r.top }, b = { r.right, r.bottom }; ClientToScreen(hwnd, &a); ClientToScreen(hwnd, &b);
-            RECT w = { a.x, a.y, b.x, b.y }, lim = mi.rcWork, clip;    /* rcWork: the monitor minus the taskbar */
+            RECT w = { a.x, a.y, b.x, b.y }, lim = cfg.borderless ? mi.rcMonitor : mi.rcWork, clip;    /* rcWork: the monitor minus the taskbar */
             if (!IntersectRect(&clip, &w, &lim)) clip = w;
             ClipCursor(&clip); clipped = TRUE;
         }
@@ -2463,6 +2464,17 @@ static HRESULT STDMETHODCALLTYPE h_Resize(IDXGISwapChain *sc, UINT n, UINT w, UI
     return o_Resize(sc, n, w, h, f, fl);
 }
 
+/* v4.45: with BorderlessFix the game never gets exclusive fullscreen: the borderless window looks the same, and Alt+Tab
+   is instant because the display mode never changes and no graphics resources are lost. */
+typedef HRESULT (STDMETHODCALLTYPE *PFN_SetFS)(IDXGISwapChain *, BOOL, IDXGIOutput *);
+static PFN_SetFS o_SetFS;
+static HRESULT STDMETHODCALLTYPE h_SetFS(IDXGISwapChain *sc, BOOL fs, IDXGIOutput *out)
+{
+    if (!fs) return o_SetFS(sc, FALSE, NULL);
+    static BOOL once; if (!once) { once = TRUE; logf_("window fix: the game asked for exclusive fullscreen - kept borderless (instant Alt+Tab)"); }
+    return S_OK;
+}
+
 static HRESULT STDMETHODCALLTYPE h_CreateSC(IDXGIFactory *f, IUnknown *dev, DXGI_SWAP_CHAIN_DESC *d, IDXGISwapChain **sc)
 {
     if (dev && g_safeMode) logf_("SAFE MODE: the game's device is left unhooked (no shader, texture or draw changes)");
@@ -2471,12 +2483,15 @@ static HRESULT STDMETHODCALLTYPE h_CreateSC(IDXGIFactory *f, IUnknown *dev, DXGI
         if (SUCCEEDED(IUnknown_QueryInterface(dev, &IID_ID3D10Device, (void **)&d10)) && d10) { hook_device(d10); ID3D10Device_Release(d10); }
     }
     if (d) { g_bbW = d->BufferDesc.Width; g_bbH = d->BufferDesc.Height; }
+    DXGI_SWAP_CHAIN_DESC wd;
+    if (d && cfg.borderless && !g_safeMode && !d->Windowed) { wd = *d; wd.Windowed = TRUE; d = &wd; logf_("window fix: exclusive fullscreen start changed to borderless"); }
     HRESULT hr = o_CreateSC(f, dev, d, sc);
     if (d) logf_("CreateSwapChain %ux%u fmt %d windowed %d samples %u -> 0x%08lx",
                  d->BufferDesc.Width, d->BufferDesc.Height, d->BufferDesc.Format, d->Windowed, d->SampleDesc.Count, hr);
     if (SUCCEEDED(hr) && sc && *sc) {
         void *p = patch_vtable(*sc, 8, (void *)h_Present); if (p) o_Present = (PFN_Present)p;
         void *r = patch_vtable(*sc, 13, (void *)h_Resize); if (r) o_Resize = (PFN_Resize)r;
+        if (cfg.borderless && !g_safeMode) { void *q = patch_vtable(*sc, 10, (void *)h_SetFS); if (q) o_SetFS = (PFN_SetFS)q; }
         logf_("swap chain hooked");
     }
     return hr;
@@ -2653,7 +2668,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.44 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.45 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

@@ -113,3 +113,7 @@ replayed with the game's own vertex shader feeding stream output (no pixels or d
 triangles are saved whatever the vertex format. `JC2FX_scene_NNN.bin` holds the draws, their vertex constants and the
 triangles; the log has a summary with the world-space bounds. JC2Mod 1.1 saves the game's render blocks for the same
 frame (`JC2Mod_scene_NNN.bin`). The first probe also logs whether the driver offers Vulkan ray tracing.
+
+## v4.45 - full screen with instant Alt+Tab
+`BorderlessFix` is on by default: the game runs in a borderless window over the whole monitor, exclusive full screen is
+never entered, and Alt+Tab switches at once. The mouse is locked to the picture only while the game is in front.
