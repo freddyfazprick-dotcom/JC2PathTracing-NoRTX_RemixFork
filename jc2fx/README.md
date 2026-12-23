@@ -151,9 +151,18 @@ never entered, and Alt+Tab switches at once. The mouse is locked to the picture 
 - When the new shaders do not compile, JC2FX uses the v4.48 shaders with their own pass order. `JC2FX.log` says so.
 - `tests/offline_frame.py` runs the shaders on an F11 capture without the game.
 
+**New in v4.50: police display and console** (needs JC2Mod 1.3)
+- **Stars** show the heat: white in a pursuit, blinking in a search, red in a hot area.
+- **Radar** shows the hostile people around you and where each one looks. Red sees you, amber searches, blue does not know.
+  The ring is the area they search, the diamond is where they last saw you.
+- **In the world**: a diamond at the last seen place, marks over enemies you aimed at, and an arc toward someone who is
+  about to notice you. Hold N for Focus: everyone hostile nearby, with distances.
+- **Console**: the key left of 1. `help` lists the commands. The game does not get your keys while it is open.
+- `PoliceHud` in `JC2FX.ini` moves the display or turns it off.
+
 ## Building
 ```bash
-zig cc -target x86-windows-gnu -shared -O2 -Wall -Wextra -Wno-unused-parameter -o dxgi.dll jc2fx.c dxgi.def
+zig cc -target x86-windows-gnu -shared -O2 -Wall -Wextra -Wno-unused-parameter -o dxgi.dll jc2fx.c dxgi.def -lgdi32
 ```
-After a change to `jc2fx_effects.hlsl`, run `python3 tools/gen_effects_header.py`. `tests/camlink_test.c` checks the
-camera code and also takes `JC2FX_scene_*.bin` files.
+After a change to a `.hlsl` file, run `python3 tools/gen_effects_header.py`. `tests/camlink_test.c` checks the
+camera code and also takes `JC2FX_scene_*.bin` files. `tests/overlay_test.c` checks the police display.
