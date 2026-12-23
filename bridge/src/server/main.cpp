@@ -3433,6 +3433,37 @@ void ProcessDeviceCommandQueue() {
         break;
       }
 
+      case RemixApi_SetupCamera:
+      {
+        auto info = remixapi_CameraInfo {};
+        info.sType = REMIXAPI_STRUCT_TYPE_CAMERA_INFO;
+        info.type = static_cast<remixapi_CameraType>(DeviceBridge::get_data());
+        for (auto* pMatrix : { &info.view, &info.projection }) {
+          void* pData = nullptr;
+          if (DeviceBridge::get_data(&pData) == sizeof(*pMatrix)) {
+            memcpy(pMatrix, pData, sizeof(*pMatrix));
+          }
+        }
+        auto params = remixapi_CameraInfoParameterizedEXT {};
+        if (remixapi::pullBool()) {
+          params.sType = REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT;
+          for (remixapi_Float3D* pVec : { &params.position, &params.forward, &params.up, &params.right }) {
+            DeviceBridge::copy_data(pVec->x);
+            DeviceBridge::copy_data(pVec->y);
+            DeviceBridge::copy_data(pVec->z);
+          }
+          DeviceBridge::copy_data(params.fovYInDegrees);
+          DeviceBridge::copy_data(params.aspect);
+          DeviceBridge::copy_data(params.nearPlane);
+          DeviceBridge::copy_data(params.farPlane);
+          info.pNext = &params;
+        }
+        if (remixapi::g_remix.SetupCamera(&info) != REMIXAPI_ERROR_CODE_SUCCESS) {
+          Logger::err("[RemixApi_SetupCamera] Remix API call failed!");
+        }
+        break;
+      }
+
       case RemixApi_CreateLight:
       {
         serialize::LightInfo lightInfo;

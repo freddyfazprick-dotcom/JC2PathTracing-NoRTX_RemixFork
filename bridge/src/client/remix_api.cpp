@@ -332,6 +332,39 @@ remixapi_ErrorCode REMIXAPI_CALL remixapi_DestroyMesh(remixapi_MeshHandle handle
   return REMIXAPI_ERROR_CODE_SUCCESS;
 }
 
+remixapi_ErrorCode REMIXAPI_CALL remixapi_SetupCamera(const remixapi_CameraInfo* info) {
+  ASSERT_REMIXAPI_PFN_TYPE(remixapi_SetupCamera);
+  if (!info || info->sType != REMIXAPI_STRUCT_TYPE_CAMERA_INFO) {
+    return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  }
+
+  const remixapi_CameraInfoParameterizedEXT* pParams = nullptr;
+  for (const void* pNext = getPNext(info); pNext; pNext = getPNext(pNext)) {
+    if (getSType(pNext) == REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT) {
+      pParams = static_cast<const remixapi_CameraInfoParameterizedEXT*>(pNext);
+      break;
+    }
+  }
+  {
+    ClientMessage c(Commands::RemixApi_SetupCamera);
+    c.send_data(static_cast<uint32_t>(info->type));
+    c.send_data(sizeof(info->view), info->view);
+    c.send_data(sizeof(info->projection), info->projection);
+    send(c, pParams ? Bool::True : Bool::False);
+    if (pParams) {
+      send(c, pParams->position);
+      send(c, pParams->forward);
+      send(c, pParams->up);
+      send(c, pParams->right);
+      send(c, pParams->fovYInDegrees);
+      send(c, pParams->aspect);
+      send(c, pParams->nearPlane);
+      send(c, pParams->farPlane);
+    }
+  }
+  return REMIXAPI_ERROR_CODE_SUCCESS;
+}
+
 remixapi_ErrorCode REMIXAPI_CALL remixapi_DrawInstance(const remixapi_InstanceInfo* info) {
   ASSERT_REMIXAPI_PFN_TYPE(remixapi_DrawInstance);
   {
@@ -937,7 +970,7 @@ extern "C" {
       interf.DestroyMaterial = remixapi_DestroyMaterial;
       interf.CreateMesh = remixapi_CreateMesh;
       interf.DestroyMesh = remixapi_DestroyMesh;
-      // interf.SetupCamera = remixapi_SetupCamera;
+      interf.SetupCamera = remixapi_SetupCamera;
       interf.DrawInstance = remixapi_DrawInstance;
       interf.CreateLight = remixapi_CreateLight;
       interf.DestroyLight = remixapi_DestroyLight;

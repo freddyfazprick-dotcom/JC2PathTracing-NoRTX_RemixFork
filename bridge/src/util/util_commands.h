@@ -464,6 +464,7 @@ namespace Commands {
 
     RemixApi_UpdateTextureFromMemory,
     RemixApi_GetConfigVariableResolved,
+    RemixApi_SetupCamera,
   };
 
   // Maybe this will be useful...  
@@ -527,6 +528,7 @@ namespace Commands {
     case RemixApi_ReleaseConfigLayer: return "RemixApi_ReleaseConfigLayer";
     case RemixApi_CreateTextureFromMemory: return "RemixApi_CreateTextureFromMemory";
     case RemixApi_UpdateTextureFromMemory: return "RemixApi_UpdateTextureFromMemory";
+    case RemixApi_SetupCamera: return "RemixApi_SetupCamera";
 
     case Bridge_SharedHeap_AddSeg: return "SharedHeap_AddSeg";
     case Bridge_SharedHeap_Alloc: return "SharedHeap_Alloc";
