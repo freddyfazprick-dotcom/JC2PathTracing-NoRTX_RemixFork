@@ -1,0 +1,472 @@
+// JC2FX effects - screen-space ray traced GI/AO, reflections, temporal denoise, composite (D3D10 / SM 4.0).
+// t-slot use differs per pass; see the C side. JC2 depth is reversed with an infinite far plane: viewZ = near / depth.
+
+cbuffer P : register(b0)
+{
+    float4 g_screen;   // w, h, 1/w, 1/h
+    float4 g_half;     // hw, hh, 1/hw, 1/hh
+    float4 g_cam;      // tan(fovY/2), aspect, near, far
+    float4 g_gi;       // giStrength, aoStrength, rayLength(m), thickness(m)
+    float4 g_fx;       // frame, reflStrength, sharpen, vignette
+    float4 g_fx2;      // enableGI, enableRefl, temporalMax, debug
+    float4 g_phys;     // visibility (km), aerial strength, glare strength, eye-adaptation strength
+    float4 g_phys2;    // frame time (s), night-vision strength, colour (chromatic) adaptation, depth valid
+};
+
+Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
+Texture2D t4 : register(t4); Texture2D t5 : register(t5); Texture2D t6 : register(t6);
+SamplerState sPoint : register(s0);
+SamplerState sLinear : register(s1);
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+float Luma(float3 c) { return dot(c, LUMA); }
+float3 ToLinear(float3 c) { return c * c * (c * 0.305306011 + 0.682171111) + 0.012522878 * c; }
+float3 ToGamma(float3 c) { c = max(c, 0.0); float3 a = sqrt(c), b = sqrt(a), d = sqrt(b); return saturate(0.585122381 * a + 0.783140355 * b - 0.368262736 * d); }
+// Filmic curve in the Fox Engine style (Kojima Productions, GDC 2013): exactly linear through shadows and mid-tones,
+// exponential shoulder above A. The same curve as the in-game engine remaster, so the ENB and JC2's own shading agree.
+// Its inverse recovers highlight energy gently (at most ~3.4x), so sky and explosions never blow up.
+static const float FOX_A = 0.6;
+float3 TM(float3 x)
+{
+    x = max(x, 0.0);
+    float3 sh = FOX_A + (1.0 - FOX_A) * (1.0 - exp(-(x - FOX_A) / (1.0 - FOX_A)));
+    return x < FOX_A ? x : sh;
+}
+float3 InvTM(float3 c)
+{
+    c = clamp(c, 0.0, 0.999);
+    float3 sh = FOX_A - (1.0 - FOX_A) * log(1.0 - (c - FOX_A) / (1.0 - FOX_A));
+    return c < FOX_A ? c : sh;
+}
+
+float ViewZFromDepth(float d)
+{
+    float far = g_cam.w;
+    return d <= g_cam.z / far ? far : min(g_cam.z / d, far);
+}
+bool IsSky(float z) { return z >= g_cam.w * 0.999; }
+float2 TanHalf() { return float2(g_cam.x * g_cam.y, g_cam.x); }
+float3 UVToView(float2 uv, float z) { float2 n = uv * 2.0 - 1.0; n.y = -n.y; return float3(n * TanHalf(), 1.0) * z; }
+float2 ViewToUV(float3 p) { float2 n = p.xy / (p.z * TanHalf()); return float2(n.x, -n.y) * 0.5 + 0.5; }
+
+float Hash(uint x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return float(x & 0x00FFFFFFU) / 16777216.0; }
+float3 Rand3(float2 vpos, uint i)
+{
+    uint f = uint(g_fx.x) % 1024u;
+    float ign = frac(52.9829189 * frac(dot(vpos + 5.588238 * float(f % 64u), float2(0.06711056, 0.00583715))));
+    uint seed = uint(vpos.x) * 1973u + uint(vpos.y) * 9277u + f * 26699u + i * 92821u;
+    return frac(float3(Hash(seed), ign, Hash(seed ^ 0x68bc21ebU)) + float3(0.7548776662, 0.5698402910, 0.4142135624) * float(i + 1u));
+}
+void Basis(float3 n, out float3 t, out float3 b)
+{
+    float3 up = abs(n.y) < 0.999 ? float3(0, 1, 0) : float3(1, 0, 0);
+    t = normalize(cross(up, n)); b = cross(n, t);
+}
+float3 CosineHemisphere(float3 n, float2 u)
+{
+    float3 t, b; Basis(n, t, b); float r = sqrt(u.x), phi = 6.2831853 * u.y;
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(saturate(1.0 - u.x)));
+}
+float3 GGXNormal(float3 n, float2 u, float roughness)
+{
+    float a = max(roughness * roughness, 1e-4);
+    float cosT = sqrt((1.0 - u.x) / (1.0 + (a * a - 1.0) * u.x)), sinT = sqrt(saturate(1.0 - cosT * cosT)), phi = 6.2831853 * u.y;
+    float3 t, b; Basis(n, t, b);
+    return normalize(t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + n * cosT);
+}
+float3 EstimateAlbedo(float3 lin) { float l = Luma(lin); return saturate(lin / max(l, 0.02) * lerp(l, 0.35, 0.65)); }
+float3 MultiBounceAO(float ao, float3 albedo)
+{
+    float3 a = 2.0404 * albedo - 0.3324, b = -4.7951 * albedo + 0.6417, c = 2.7552 * albedo + 0.6903;
+    return max(ao, ((ao * a + b) * ao + c) * ao);
+}
+float4 DBG(float3 c) { return float4(InvTM(ToLinear(saturate(c))), 1); }   // debug views survive the final tone map unchanged
+float EffectFade(float z) { return 1.0 - smoothstep(0.12 * g_cam.w, 0.2 * g_cam.w, z); }
+
+void FullscreenVS(uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0)
+{
+    uv = float2((id == 2) ? 2.0 : 0.0, (id == 1) ? 2.0 : 0.0);
+    pos = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+
+// ---------------------------------------------------------------- 1. prepare (half res): t0 = depth (full res), t1 = scene, t2 = history GI
+float3 PosAt(float2 uv) { return UVToView(uv, ViewZFromDepth(t0.SampleLevel(sPoint, uv, 0).r)); }
+void PS_Prepare(float4 vpos : SV_Position, float2 uv : TEXCOORD0, out float4 oND : SV_Target0, out float4 oRad : SV_Target1)
+{
+    float2 px = g_half.zw;
+    float3 c = PosAt(uv), r = PosAt(uv + float2(px.x, 0)), l = PosAt(uv - float2(px.x, 0));
+    float3 d = PosAt(uv + float2(0, px.y)), u = PosAt(uv - float2(0, px.y));
+    float3 dx = abs(r.z - c.z) < abs(c.z - l.z) ? r - c : c - l;
+    float3 dy = abs(d.z - c.z) < abs(c.z - u.z) ? d - c : c - u;
+    float3 n = normalize(cross(dy, dx)); if (dot(n, c) > 0.0) n = -n;
+    oND = float4(n, c.z);
+    float3 lin = ToLinear(t1.SampleLevel(sLinear, uv, 0).rgb);
+    float3 hdr = lerp(lin, InvTM(lin), 0.6) + t2.SampleLevel(sPoint, uv, 0).rgb * EstimateAlbedo(lin) * 0.25 * g_gi.x;
+    oRad = float4(IsSky(c.z) ? hdr * 0.5 : hdr, 1.0);
+}
+
+// ---------------------------------------------------------------- ray march through the half-res depth (t0 = ND)
+bool March(float3 origin, float3 dir, float maxDist, int steps, float jitter, float thick, bool refine, out float2 hitUV, out float hitT)
+{
+    hitUV = 0; hitT = maxDist; float prevT = 0;
+    [loop] for (int s = 0; s < steps; s++)
+    {
+        float f = (float(s) + jitter) / float(steps); float t = maxDist * f * f;
+        float3 p = origin + dir * t;
+        if (p.z <= 0.05) return false;
+        float2 uv = ViewToUV(p);
+        if (any(uv < 0.0) || any(uv > 1.0)) return false;
+        float sz = t0.SampleLevel(sPoint, uv, 0).w, dz = p.z - sz;
+        if (dz > 0.0 && dz < thick * (1.0 + p.z * 0.01) + t * 0.05 && !IsSky(sz))
+        {
+            if (refine)
+            {
+                float lo = prevT, hi = t;
+                [unroll] for (int r = 0; r < 5; r++)
+                {
+                    float mid = (lo + hi) * 0.5; float3 pm = origin + dir * mid;
+                    if (pm.z > t0.SampleLevel(sPoint, ViewToUV(pm), 0).w) hi = mid; else lo = mid;
+                }
+                t = hi; uv = ViewToUV(origin + dir * t);
+            }
+            hitUV = uv; hitT = t; return true;
+        }
+        prevT = t;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- 2. GI + AO trace: t0 = ND, t1 = radiance (mips)
+float4 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 nd = t0.SampleLevel(sPoint, uv, 0);
+    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) return float4(0, 0, 0, 1);
+    float3 n = nd.xyz, p = UVToView(uv, nd.w), origin = p + n * (0.03 + nd.w * 0.002);
+    float maxDist = g_gi.z * (1.0 + nd.w * 0.02), aoR = 1.5 * (1.0 + nd.w * 0.01);
+    int steps = max(int(12.0 * lerp(1.0, 0.5, saturate(nd.w / (0.2 * g_cam.w)))), 4);
+    float3 gi = 0; float vis = 0;
+    [loop] for (uint i = 0u; i < 2u; i++)
+    {
+        float3 r = Rand3(vpos.xy, i); float3 dir = CosineHemisphere(n, r.xy);
+        float2 huv; float ht;
+        if (March(origin, dir, maxDist, steps, r.z, g_gi.w, false, huv, ht))
+        {
+            float3 hn = t0.SampleLevel(sPoint, huv, 0).xyz;
+            gi += t1.SampleLevel(sLinear, huv, saturate(ht / maxDist) * 4.0).rgb * smoothstep(-0.15, 0.25, dot(hn, -dir));
+            vis += saturate(ht / aoR);
+        }
+        else vis += 1.0;
+    }
+    return float4(gi * 0.5, vis * 0.5);
+}
+
+// ---------------------------------------------------------------- 3. reflections: t0 = ND, t1 = radiance
+float4 PS_TraceRefl(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 nd = t0.SampleLevel(sPoint, uv, 0);
+    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) return 0;
+    float3 p = UVToView(uv, nd.w), v = normalize(p), r3 = Rand3(vpos.xy, 7u);
+    float3 dir = reflect(v, GGXNormal(nd.xyz, r3.xy, 0.25));
+    if (dot(dir, nd.xyz) <= 0.0) dir = reflect(v, nd.xyz);
+    float2 huv; float ht;
+    if (March(p + nd.xyz * (0.03 + nd.w * 0.002), dir, 80.0 * (1.0 + nd.w * 0.02), 20, r3.z, g_gi.w * 2.0, true, huv, ht))
+    {
+        float2 edge = saturate(min(huv, 1.0 - huv) * 12.0);
+        return float4(t1.SampleLevel(sLinear, huv, 0.25 * saturate(ht / 20.0) * 4.0).rgb, edge.x * edge.y);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- 4. temporal: t0 = GI raw, t1 = refl raw, t2 = ND, t3 = hist GI, t4 = hist refl, t5 = prev meta, t6 = radiance
+void PS_Temporal(float4 vpos : SV_Position, float2 uv : TEXCOORD0, out float4 oGI : SV_Target0, out float4 oRefl : SV_Target1, out float4 oMeta : SV_Target2)
+{
+    float4 cur = t0.SampleLevel(sPoint, uv, 0), curR = t1.SampleLevel(sPoint, uv, 0);
+    float z = t2.SampleLevel(sPoint, uv, 0).w;
+    if (IsSky(z) || EffectFade(z) <= 0.0) { oGI = cur; oRefl = curR; oMeta = float4(z, 0, 1, 0); return; }
+    float4 m1 = 0, m2 = 0, r1 = 0, r2 = 0;
+    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)
+    {
+        float2 o = float2(x, y) * g_half.zw;
+        float4 s = t0.SampleLevel(sPoint, uv + o, 0), sr = t1.SampleLevel(sPoint, uv + o, 0);
+        m1 += s; m2 += s * s; r1 += sr; r2 += sr * sr;
+    }
+    m1 /= 9.0; m2 /= 9.0; r1 /= 9.0; r2 /= 9.0;
+    float4 sg = sqrt(max(m2 - m1 * m1, 0.0)), sgr = sqrt(max(r2 - r1 * r1, 0.0));
+    float l = Luma(TM(t6.SampleLevel(sPoint, uv, 0).rgb));
+    float4 prev = t5.SampleLevel(sPoint, uv, 0);
+    float conf = exp(-abs(z - prev.x) / max(z, 1e-3) * 40.0) * exp(-abs(l - prev.y) * 8.0);
+    float len = clamp(prev.z * conf + 1.0, 1.0, g_fx2.z);
+    if (g_fx.x < 2.0) len = 1.0;
+    float a = 1.0 / len;
+    oGI = lerp(clamp(t3.SampleLevel(sPoint, uv, 0), m1 - sg * 2.5, m1 + sg * 2.5), cur, a);
+    oRefl = lerp(clamp(t4.SampleLevel(sPoint, uv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
+    oMeta = float4(z, l, len, 0);
+}
+
+void PS_Store(float4 vpos : SV_Position, float2 uv : TEXCOORD0, out float4 o0 : SV_Target0, out float4 o1 : SV_Target1, out float4 o2 : SV_Target2)
+{
+    o0 = t0.SampleLevel(sPoint, uv, 0); o1 = t1.SampleLevel(sPoint, uv, 0); o2 = t2.SampleLevel(sPoint, uv, 0);
+}
+
+// ---------------------------------------------------------------- 5. a-trous denoise: t0 = src, t1 = ND, t2 = meta
+float4 ATrous(float2 uv, float stepSize)
+{
+    float4 nd = t1.SampleLevel(sPoint, uv, 0), center = t0.SampleLevel(sPoint, uv, 0);
+    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) return center;
+    float spread = lerp(1.0, 0.5, saturate(t2.SampleLevel(sPoint, uv, 0).z / max(g_fx2.z, 1.0)));
+    float4 sum = 0; float wsum = 0;
+    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)
+    {
+        float2 o = float2(x, y) * stepSize * g_half.zw;
+        float4 s = t0.SampleLevel(sPoint, uv + o, 0), snd = t1.SampleLevel(sPoint, uv + o, 0);
+        float k = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+        float w = k * exp(-abs(snd.w - nd.w) / (nd.w * 0.02 * spread + 1e-3)) * pow(saturate(dot(snd.xyz, nd.xyz)), 16.0) * (IsSky(snd.w) ? 0.0 : 1.0);
+        sum += s * w; wsum += w;
+    }
+    return wsum > 1e-5 ? sum / wsum : center;
+}
+float4 PS_Den1(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 1.0); }
+float4 PS_Den2(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 2.0); }
+float4 PS_Den3(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 4.0); }
+
+// ---------------------------------------------------------------- 6. composite (full res): t0 = scene, t1 = GI (denoised), t2 = refl, t3 = ND, t4 = depth
+float4 Upsample(Texture2D src, float2 uv, float z)
+{
+    float2 pos = uv * g_half.xy - 0.5, base = floor(pos), f = pos - base;
+    float4 sum = 0; float wsum = 0;
+    [unroll] for (int j = 0; j < 4; j++)
+    {
+        float2 o = float2(j % 2, j / 2), tuv = (base + o + 0.5) * g_half.zw;
+        float tz = t3.SampleLevel(sPoint, tuv, 0).w;
+        float wb = (o.x > 0.5 ? f.x : 1.0 - f.x) * (o.y > 0.5 ? f.y : 1.0 - f.y);
+        float w = wb * exp(-abs(tz - z) / (z * 0.03 + 1e-3)) + wb * 1e-4;
+        sum += src.SampleLevel(sPoint, tuv, 0) * w; wsum += w;
+    }
+    return sum / max(wsum, 1e-6);
+}
+
+float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float2 px = g_screen.zw;
+    float3 c = t0.SampleLevel(sPoint, uv, 0).rgb;
+    // contrast-adaptive sharpening (on the game image, before lighting is added)
+    float3 n = t0.SampleLevel(sPoint, uv + float2(0, -px.y), 0).rgb, s = t0.SampleLevel(sPoint, uv + float2(0, px.y), 0).rgb;
+    float3 e = t0.SampleLevel(sPoint, uv + float2(px.x, 0), 0).rgb, w = t0.SampleLevel(sPoint, uv + float2(-px.x, 0), 0).rgb;
+    float mn = min(Luma(c), min(min(Luma(n), Luma(s)), min(Luma(e), Luma(w)))), mx = max(Luma(c), max(max(Luma(n), Luma(s)), max(Luma(e), Luma(w))));
+    float k = -sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4))) * lerp(0.0, 0.2, saturate(g_fx.z));
+    c = saturate((c + (n + s + e + w) * k) / (1.0 + 4.0 * k));
+
+    float z = ViewZFromDepth(t4.SampleLevel(sPoint, uv, 0).r);
+    int dbg = int(g_fx2.w + 0.5);
+    if (dbg == 1) return DBG(saturate(log2(1.0 + z) / log2(1.0 + g_cam.w)).xxx);
+    if (dbg == 2) return DBG(t3.SampleLevel(sPoint, uv, 0).xyz * 0.5 + 0.5);
+    if (!IsSky(z) && (g_fx2.x > 0.5 || g_fx2.y > 0.5))
+    {
+        float fade = EffectFade(z);
+        float3 lin = ToLinear(c), hdr = InvTM(lin), albedo = EstimateAlbedo(lin);
+        float l = Luma(lin);
+        if (g_fx2.x > 0.5)
+        {
+            float4 gi = Upsample(t1, uv, z);
+            gi.rgb = lerp(Luma(gi.rgb).xxx, gi.rgb, 0.45);      // screen-space bounce is view dependent: keep its colour subtle
+            if (dbg == 3) return DBG(ToGamma(TM(gi.rgb * g_gi.x)));
+            if (dbg == 4) return DBG(pow(saturate(gi.a), 1.6).xxx);
+            float ao = pow(saturate(gi.a), 1.6);
+            float3 aoMB = lerp(1.0, MultiBounceAO(ao, albedo), g_gi.y * fade * (1.0 - saturate(l * 2.0) * 0.6));
+            hdr = hdr * aoMB + albedo * gi.rgb * g_gi.x * fade * Luma(aoMB);
+        }
+        if (g_fx2.y > 0.5)
+        {
+            float4 rf = Upsample(t2, uv, z);
+            if (dbg == 5) return DBG(ToGamma(TM(rf.rgb)) * rf.a);
+            float3 nn = t3.SampleLevel(sPoint, uv, 0).xyz, v = normalize(UVToView(uv, z));
+            float NoV = saturate(dot(-v, nn)), F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
+            hdr = lerp(hdr, rf.rgb, saturate(F * rf.a * g_fx.y * smoothstep(0.3, 0.85, nn.y) * fade));
+        }
+        return float4(hdr, 1);
+    }
+    return float4(InvTM(ToLinear(c)), 1);
+}
+
+// ================================================================ 7. physically based camera / eye (v3)
+// All of this works in display-linear light (sRGB decoded, then Reinhard-inverted to recover highlight energy),
+// so a pixel no effect touches comes back bit-for-bit the same.
+//
+// Aerial perspective: Beer-Lambert extinction with measured clear-air coefficients.
+//   Rayleigh scattering of air at sea level, RGB = 680/550/440 nm: (5.802, 13.558, 33.100) x 1e-6 per metre
+//   (Bruneton & Neyret 2008; Hillaire 2020). Aerosol (Mie) extinction from the meteorological visibility V
+//   (Koschmieder: beta = 3.912 / V at 550 nm) minus the Rayleigh part, wavelength-neutral. In-scattered light is the
+//   frame's own measured horizon sky colour, so the haze always matches JC2's time of day and weather.
+static const float3 BETA_RAYLEIGH = float3(5.802e-6, 13.558e-6, 33.100e-6);
+float3 Transmittance(float dist)
+{
+    float betaTotal550 = 3.912 / max(g_phys.x * 1000.0, 100.0);
+    float betaMie = max(betaTotal550 - BETA_RAYLEIGH.y, 0.0);
+    return exp(-(BETA_RAYLEIGH + betaMie) * dist * g_phys.y);
+}
+
+// ---------------------------------------------------------------- 7a. glare / luminance prefilter (half res): t0 = HDR scene
+// rgb: light that scatters inside the eye (all of it; the PSF weights decide how far), a: log luminance for adaptation
+float4 PS_Prefilter(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float2 o = g_half.zw * 0.25;
+    float3 c = (t0.SampleLevel(sLinear, uv + float2(-o.x, -o.y), 0).rgb + t0.SampleLevel(sLinear, uv + float2(o.x, -o.y), 0).rgb +
+                t0.SampleLevel(sLinear, uv + float2(-o.x, o.y), 0).rgb + t0.SampleLevel(sLinear, uv + float2(o.x, o.y), 0).rgb) * 0.25;
+    c = min(c, 6.0);
+    return float4(c, log(clamp(Luma(c), 1e-3, 4.0)));
+}
+
+// ---------------------------------------------------------------- 7b. adaptation (1x1): t0 = glare chain, t1 = previous state, t2 = HDR scene, t3 = depth
+// rgb: horizon sky radiance (measured from sky pixels), a: adapted log luminance.
+// Temporal response after Pattanaik et al. 2000 / Ferwerda et al. 1996: light adaptation (cones) is fast (tau ~0.4 s),
+// dark adaptation is slow (tau ~4 s, the early cone phase of the dark-adaptation curve).
+float4 PS_Adapt(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    // pixel 0: rgb = horizon sky radiance, a = adapted log luminance
+    // pixel 1: rgb = estimated illuminant colour (for chromatic adaptation), a = unused
+    bool px1 = vpos.x > 1.0;
+    float4 prev = t1.SampleLevel(sPoint, float2(px1 ? 0.75 : 0.25, 0.5), 0);
+    bool first = g_fx.x < 2.0 || !(prev.a == prev.a) || (!px1 && prev.a == 0.0) || (px1 && Luma(prev.rgb) <= 0.0);
+    float dt = clamp(g_phys2.x, 0.0, 0.25);
+    // centre-weighted metering like the eye's (fovea + parafovea weigh most), on a 12x8 grid of the 60x34 glare mip
+    float logSum = 0, wSum = 0; float3 wp = 0; float wpw = 0;
+    [loop] for (int j = 0; j < 8; j++)
+    [loop] for (int i = 0; i < 12; i++)
+    {
+        float2 suv = float2((i + 0.5) / 12.0, (j + 0.5) / 8.0);
+        float4 g = t0.SampleLevel(sLinear, suv, 4.0);
+        float2 d = (suv - 0.5) * float2(g_cam.y, 1.0);
+        float w = exp(-dot(d, d) / 0.12) + 0.2;
+        logSum += g.a * w; wSum += w;
+        float3 c = g.rgb; float l = Luma(c), mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+        float sat = (mx - mn) / max(mx, 1e-4);
+        float ww = l * pow(saturate(1.0 - sat), 4.0);           // bright, neutral surfaces reveal the illuminant ("white patch")
+        wp += c * ww; wpw += ww;
+    }
+    if (px1)
+    {
+        // illuminant: only updated when enough bright neutral surfaces are in view (confidence), and over ~30 s, so it
+        // follows the time of day and weather, never the camera direction
+        float3 ill = wpw > 1e-4 ? wp / wpw : float3(1, 1, 1);
+        ill /= max(Luma(ill), 1e-4);
+        float conf = saturate(wpw / (wSum * 0.02 + 1e-4));
+        float k = (1.0 - exp(-dt / 30.0)) * conf;
+        return float4(first ? float3(1, 1, 1) : lerp(prev.rgb, ill, k), 1);
+    }
+    float logAvg = logSum / wSum;
+    // asymmetric temporal response: light adaptation ~0.5 s, dark adaptation ~6 s (cone phase of the dark-adaptation curve)
+    float tau = logAvg > prev.a ? 0.5 : 6.0;
+    float a = first ? logAvg : lerp(prev.a, logAvg, 1.0 - exp(-dt / tau));
+    float3 sky = 0; float n = 0;
+    if (g_phys2.w > 0.5)
+    {
+        [loop] for (int jj = 0; jj < 8; jj++)
+        [loop] for (int ii = 0; ii < 16; ii++)
+        {
+            float2 suv = float2((ii + 0.5) / 16.0, (jj + 0.5) / 16.0 * 0.9);
+            if (t3.SampleLevel(sPoint, suv, 0).r <= g_cam.z / 25000.0) { sky += min(t2.SampleLevel(sLinear, suv, 0).rgb, 4.0); n += 1.0; }
+        }
+    }
+    float3 skyNow = n > 2.0 ? sky / n : (first ? float3(0.45, 0.55, 0.7) : prev.rgb);
+    float3 skyC = first ? skyNow : lerp(prev.rgb, skyNow, 1.0 - exp(-dt / 20.0));   // haze colour follows time of day, not the camera
+    return float4(skyC, a);
+}
+
+// ---------------------------------------------------------------- 7c. final (full res): t0 = HDR scene, t1 = glare chain, t2 = adaptation, t3 = depth
+float3 ScotopicTint(float3 hdr, float night)
+{
+    // Scotopic luminance from linear RGB via CIE XYZ (Larson, Rushmeier & Piatko 1997): V = Y (1.33 (1 + (Y+Z)/X) - 1.68)
+    float X = dot(hdr, float3(0.4124, 0.3576, 0.1805)), Y = dot(hdr, float3(0.2126, 0.7152, 0.0722)), Z = dot(hdr, float3(0.0193, 0.1192, 0.9505));
+    float V = max(Y * (1.33 * (1.0 + (Y + Z) / max(X, 1e-4)) - 1.68), 0.0);
+    // rods see no colour; night scenes take on the blue-shifted appearance measured by Thompson, Shirley & Ferwerda 2002
+    float3 rod = V * float3(1.05, 0.97, 1.27) / 1.0967;
+    return lerp(hdr, rod, night);
+}
+
+// Sky test straight from the raw reversed-infinite depth (anything beyond 25 km is sky), so distant mountains
+// still receive aerial perspective even though the GI passes stop at g_cam.w.
+float RawDepth(float2 uv) { return t3.SampleLevel(sPoint, uv, 0).r; }
+bool RawSky(float d) { return d <= g_cam.z / 25000.0; }
+
+float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float3 hdr = t0.SampleLevel(sPoint, uv, 0).rgb;
+    int dbg = int(g_fx2.w + 0.5);
+    if (dbg >= 1 && dbg <= 5) return float4(ToGamma(TM(hdr)), 1);
+    float4 adapt = t2.SampleLevel(sPoint, float2(0.25, 0.5), 0);
+    float3 illum = t2.SampleLevel(sPoint, float2(0.75, 0.5), 0).rgb;
+
+    // 1. aerial perspective (needs depth)
+    if (g_phys2.w > 0.5 && g_phys.y > 0.0)
+    {
+        float d = RawDepth(uv);
+        if (!RawSky(d))
+        {
+            float dist = length(UVToView(uv, g_cam.z / d));
+            float3 T = Transmittance(dist);
+            if (dbg == 7) return float4(T, 1);
+            hdr = hdr * T + adapt.rgb * (1.0 - T);
+        }
+    }
+
+    // 2. veiling glare of the human eye: energy-conserving, point-spread falloff ~ 1/r^2 at wide angles
+    //    (Spencer, Shirley, Zimmerman & Greenberg 1995). Mips 1..7 of the half-res chain cover ~1 to ~60 arc-degrees.
+    if (g_phys.z > 0.0)
+    {
+        float3 g = 0; float wsum = 0;
+        [unroll] for (int m = 1; m <= 7; m++)
+        {
+            float w = 1.0 / (float)(m * m) + 0.12;          // narrow core + wide ciliary-corona skirt
+            g += t1.SampleLevel(sLinear, uv, (float)m).rgb * w; wsum += w;
+        }
+        g /= wsum;
+        if (dbg == 6) return float4(ToGamma(TM(g)), 1);
+        float k = 0.04 * g_phys.z;                           // ~4 % of light scatters in a healthy eye
+        hdr = hdr * (1.0 - k) + g * k;
+    }
+
+    // 3. eye adaptation: the log-average (geometric mean) luminance is steered toward a middle-grey key
+    //    (Reinhard et al. 2002), partially, so JC2's own exposure design is kept: strength 0 = off, 1 = full.
+    //    Key 0.2 is the typical geometric mean of a JC2 daylight frame in this space, so daylight is left as is.
+    float Lavg = exp(adapt.a);
+    float expo = clamp(0.2 / max(Lavg, 1e-3), 0.35, 3.0);
+    hdr *= pow(expo, g_phys.w * 0.5);
+
+    // 4. mesopic / scotopic vision at night: colour fades toward the rods' blue-shifted response, fine detail
+    //    softens (rods pool over larger receptive fields)
+    if (g_phys2.y > 0.0)
+    {
+        float night = saturate(1.0 - (log10(max(Lavg, 1e-5)) + 2.52) / 1.12) * g_phys2.y;   // Lavg 0.003 -> full, 0.04 -> none
+        if (dbg == 8) return float4(night.xxx, 1);
+        if (night > 0.001)
+        {
+            float3 soft = t1.SampleLevel(sLinear, uv, 0.0).rgb;
+            hdr = lerp(hdr, lerp(hdr, soft, 0.5), night * 0.6);
+            hdr = ScotopicTint(hdr, night * 0.8);
+        }
+    }
+
+    // 4b. chromatic adaptation: the eye white-balances toward the illuminant (von Kries scaling in the CAT02 cone
+    //     space of CIECAM02, degree of adaptation D ~ 0.8 for an average surround). Partial by design: a sunset stays
+    //     warm, a green or purple cast from JC2's lighting is pulled toward neutral as a human eye would.
+    if (g_phys2.z > 0.0 && Luma(illum) > 0.0)
+    {
+        static const float3x3 RGB2LMS = float3x3(0.3904, 0.5498, 0.0089, 0.0708, 0.9631, 0.0013, 0.0231, 0.1280, 0.9361);  // linear sRGB -> CAT02 LMS
+        static const float3x3 LMS2RGB = float3x3(2.8580, -1.6288, -0.0249, -0.2101, 1.1583, 0.0003, -0.0418, -0.1180, 1.0686);
+        float3 lmsW = mul(RGB2LMS, float3(1, 1, 1)), lmsI = mul(RGB2LMS, illum);
+        float3 gain = clamp(lerp(1.0, lmsW / max(lmsI, 1e-4), 0.8 * g_phys2.z), 0.9, 1.11);
+        float lumBefore = Luma(hdr);
+        hdr = max(mul(LMS2RGB, mul(RGB2LMS, hdr) * gain), 0.0);
+        hdr *= lumBefore / max(Luma(hdr), 1e-5);              // colour only: brightness is left exactly as it was
+    }
+
+    // 5. natural vignetting: cos^4 law of illumination falloff, from the real field angle of each pixel
+    float2 n = (uv * 2.0 - 1.0) * TanHalf();
+    float cosT = rsqrt(1.0 + dot(n, n));
+    hdr *= lerp(1.0, cosT * cosT * cosT * cosT, g_fx.w);
+
+    return float4(ToGamma(TM(hdr)), 1);
+}
+
+// mode 1 proof tint
+float4 PS_Tint(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return float4(t0.SampleLevel(sPoint, uv, 0).rgb * float3(1.0, 0.35, 1.0), 1); }

@@ -1,0 +1,13 @@
+LIBRARY dxgi
+EXPORTS
+    CreateDXGIFactory = CreateDXGIFactory@8
+    CreateDXGIFactory1 = CreateDXGIFactory1@8
+    CreateDXGIFactory2 = CreateDXGIFactory2@12
+    DXGID3D10CreateDevice = thunk_DXGID3D10CreateDevice
+    DXGID3D10CreateLayeredDevice = thunk_DXGID3D10CreateLayeredDevice
+    DXGID3D10GetLayeredDeviceSize = thunk_DXGID3D10GetLayeredDeviceSize
+    DXGID3D10RegisterLayers = thunk_DXGID3D10RegisterLayers
+    DXGIDumpJournal = thunk_DXGIDumpJournal
+    DXGIReportAdapterConfiguration = thunk_DXGIReportAdapterConfiguration
+    DXGIGetDebugInterface1 = thunk_DXGIGetDebugInterface1
+    DXGIDeclareAdapterRemovalSupport = thunk_DXGIDeclareAdapterRemovalSupport
