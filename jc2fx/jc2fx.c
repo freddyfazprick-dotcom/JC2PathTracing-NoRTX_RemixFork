@@ -2621,6 +2621,10 @@ static void load_jc2mod(void)
     g_modConsole = (unsigned (*)(const char *, char *, unsigned))(void *)GetProcAddress(m, "jc2mod_console");
     g_aimAt = (void (*)(unsigned))(void *)GetProcAddress(m, "jc2mod_aim_at");
     g_setTyping = (void (*)(unsigned))(void *)GetProcAddress(m, "jc2mod_set_typing");
+    g_getUi = (unsigned (*)(OvDraw *, unsigned))(void *)GetProcAddress(m, "jc2mod_get_ui");
+    g_uiOpen = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_ui_open");
+    g_setVars = (void (*)(const void *, unsigned, void (*)(const char *)))(void *)GetProcAddress(m, "jc2mod_set_vars");
+    if (g_setVars) g_setVars(k_vars, N_VARS, con_run);
     g_sceneProbe = (PFN_SceneProbe)(void *)GetProcAddress(m, "jc2mod_scene_probe");   /* v4.44: render-block dump */
     {
         unsigned (*safe)(void) = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_safe_mode");
@@ -2753,7 +2757,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.51 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.52 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

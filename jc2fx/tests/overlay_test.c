@@ -1,5 +1,5 @@
 /* Runs the overlay's drawing code without a game and writes its quads for a renderer.
- * Usage: overlay_test <out folder>. Writes <scene>.quads (floats: 16 per quad). */
+ * Usage: overlay_test <out folder> [shapes]. Writes <scene>.quads (floats: 16 per quad). */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -31,8 +31,8 @@ static void save(const char *dir, const char *name)
 }
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
-    ov.w = 1920; ov.h = 1080; ov.cw = 11; ov.ch = 23; ov.aw = 16 * 13; ov.ah = 6 * 25; ov.q = calloc(OV_QUADS, sizeof(OvQuad));
+    assert(argc >= 2);
+    ov.w = 1920; ov.h = 1080; ov.cw = 10; ov.ch = 23; ov.bw = 20; ov.bh = 46; ov.aw = 16 * 22; ov.ah = 6 * 25 + 6 * 48; ov.q = calloc(OV_QUADS, sizeof(OvQuad));
     cam.tanHalf = tanf(0.5f); cam.aspect = 16 / 9.0f; cam.valid = TRUE; cam.frame = 6;
 
     /* Directions stay right for every way the camera looks, also steeply down. */
@@ -82,6 +82,12 @@ int main(int argc, char **argv)
     h.mode = OV_CALM; h.focus = 0; for (int i = 0; i < 8; i++) { c[i].notice = 0; c[i].flags &= ~(unsigned)OV_MARKED; }
     for (int i = 0; i < 200; i++) { ov.n = 0; ov_hud(&h, c, 8, 0.1); }
     assert(ov.n == 0);
+
+    /* JC2Mod's screens: text of any size, a missing end of the text, marks behind the camera. */
+    if (argc > 2) { FILE *f = fopen(argv[2], "rb"); assert(f); static OvDraw ui[400]; int k = (int)fread(ui, sizeof(OvDraw), 400, f); fclose(f); ov.n = 0; ov_ui(ui, k); save(argv[1], "ui"); }
+    OvDraw d[2]; memset(d, 0, sizeof d); d[0].kind = D_LABEL; d[0].size = 34; d[0].color[3] = 1; memset(d[0].text, 'W', sizeof d[0].text); ov.n = 0; ov_ui(d, 1); assert(ov.n == 198);
+    for (int i = 0; i < ov.n; i++) assert(ov.q[i].uv[1] > 0.33f && ov.q[i].uv[1] + ov.q[i].uv[3] <= 1);
+    d[1].kind = D_MARK; d[1].color[3] = 1; look(0, 0); memcpy(d[1].pos, cam.campos, 12); d[1].pos[2] += 50; strcpy(d[1].text, "Cargo"); ov.n = 0; ov_ui(d + 1, 1); assert(ov.n > 10); d[1].pos[2] -= 100; ov.n = 0; ov_ui(d + 1, 1); assert(!ov.n);
 
     /* Long and many lines stay inside the console's buffers. */
     char longest[2000]; memset(longest, 'x', sizeof longest); longest[1999] = 0; con_print(longest); assert(g_conCount == 11); con_print("a\nb\n"); assert(g_conCount == 13);

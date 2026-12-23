@@ -151,6 +151,13 @@ never entered, and Alt+Tab switches at once. The mouse is locked to the picture 
 - When the new shaders do not compile, JC2FX uses the v4.48 shaders with their own pass order. `JC2FX.log` says so.
 - `tests/offline_frame.py` runs the shaders on an F11 capture without the game.
 
+**New in v4.52: menu and messages** (needs JC2Mod 1.5)
+
+- **Insert** opens the menu: Rico, Mother Base, nemeses, intel, picture and options. Tab changes the page, the arrows
+  select and change, Enter confirms. The picture page changes this file's settings while you play.
+- Prompts, subtitles, news and the adrenaline bar are drawn from a list that JC2Mod hands over each frame.
+- Console: `save` writes the picture settings into `JC2FX.ini` and keeps its remarks.
+
 **New in v4.51: stealth display** (needs JC2Mod 1.4)
 
 - While someone near would attack you on sight, a bar at the bottom shows how well you can be seen.

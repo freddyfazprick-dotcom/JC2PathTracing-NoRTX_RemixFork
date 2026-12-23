@@ -10,6 +10,10 @@ static unsigned (*g_getContacts)(OvContact *, unsigned);
 static unsigned (*g_modConsole)(const char *, char *, unsigned);
 static void (*g_aimAt)(unsigned);
 static void (*g_setTyping)(unsigned);
+static unsigned (*g_getUi)(OvDraw *, unsigned);
+static unsigned (*g_uiOpen)(void);
+static void (*g_setVars)(const void *, unsigned, void (*)(const char *));
+static BOOL g_mute;                                         /* the console or JC2Mod's menu has the keyboard */
 
 static struct {
     ID3D10Device *dev; ID3D10VertexShader *vs; ID3D10PixelShader *ps; ID3D10Buffer *cb; ID3D10BlendState *bs; ID3D10RasterizerState *rs;
@@ -18,17 +22,46 @@ static struct {
 } od;
 
 /* ------------------------------------------------------------------ console commands */
-/* Graphics values that can be changed while playing. */
-static const struct { const char *name; float *v; float lo, hi; const char *what; } k_vars[] = {
-    { "gi", &cfg.giStrength, 0, 4, "bounce light" }, { "ao", &cfg.aoStrength, 0, 2, "corner shading" }, { "lights", &cfg.gameLights, 0, 5, "light from lamps" },
-    { "reflections", &cfg.reflStrength, 0, 2, "screen reflections" }, { "sharpen", &cfg.sharpen, 0, 2, "sharpening" }, { "vignette", &cfg.vignette, 0, 1, "dark corners" },
-    { "glare", &cfg.glare, 0, 3, "eye glare" }, { "shafts", &cfg.shafts, 0, 3, "sun shafts" }, { "farshadows", &cfg.farShadows, 0, 1, "distant shadows" },
-    { "contact", &cfg.contact, 0, 1, "contact shadows" }, { "emissive", &cfg.emissiveGI, 0, 4, "light from bright surfaces" }, { "grain", &cfg.grain, 0, 1, "sensor noise" },
-    { "night", &cfg.night, 0, 1, "night vision of the eye" }, { "fringe", &cfg.lensCA, 0, 2, "lens colour fringe" }, { "haze", &cfg.aerial, 0, 2, "distance haze" },
-    { "history", &cfg.temporalMax, 1, 64, "frames of light history" }, { "rays", &g_raysNow, 1, 8, "GI rays right now" }, { "cap", &cfg.frameCap, -1, 240, "frame cap (-1 auto, 0 off)" },
+/* Graphics values that can be changed while playing; the last column is their name in JC2FX.ini. JC2Mod's menu shows them too (its menu.rs, Var). */
+static const struct { const char *name; float *v; float lo, hi; const char *what, *key; } k_vars[] = {
+    { "gi", &cfg.giStrength, 0, 4, "bounce light", "GIStrength" },
+    { "ao", &cfg.aoStrength, 0, 2, "corner shading", "AOStrength" },
+    { "lights", &cfg.gameLights, 0, 5, "light from lamps", "GameLights" },
+    { "emissive", &cfg.emissiveGI, 0, 4, "light from bright surfaces", "EmissiveGI" },
+    { "sky", &cfg.skyLight, 0, 3, "light from the sky", "SkyLight" },
+    { "air", &cfg.sunAir, 0, 3, "sunlit air", "SunlitAir" },
+    { "haze", &cfg.aerial, 0, 2, "distance haze", "AerialPerspective" },
+    { "shafts", &cfg.shafts, 0, 3, "sun shafts", "SunShafts" },
+    { "reflections", &cfg.reflStrength, 0, 2, "screen reflections", "ReflStrength" },
+    { "farshadows", &cfg.farShadows, 0, 1, "distant shadows", "FarShadows" },
+    { "contact", &cfg.contact, 0, 1, "contact shadows", "ContactShadows" },
+    { "leaves", &cfg.leafGlow, 0, 2, "light through leaves", "LeafGlow" },
+    { "vibrance", &cfg.vibrance, 0, 1, "colour strength", "Vibrance" },
+    { "film", &cfg.film, 0, 1, "film look", "FilmLook" },
+    { "sharpen", &cfg.sharpen, 0, 2, "sharpening", "Sharpen" },
+    { "vignette", &cfg.vignette, 0, 1, "dark corners", "Vignette" },
+    { "glare", &cfg.glare, 0, 3, "eye glare", "EyeGlare" },
+    { "night", &cfg.night, 0, 1, "night vision of the eye", "NightVision" },
+    { "grain", &cfg.grain, 0, 1, "sensor noise", "SensorNoise" },
+    { "fringe", &cfg.lensCA, 0, 2, "lens colour fringe", "ChromaticAberration" },
+    { "history", &cfg.temporalMax, 1, 64, "frames of light history", "TemporalMax" },
+    { "rays", &g_raysNow, 1, 8, "GI rays right now", NULL },
+    { "cap", &cfg.frameCap, -1, 240, "frame cap (-1 auto, 0 off)", "FrameCap" },
 };
 #define N_VARS ((int)(sizeof k_vars / sizeof k_vars[0]))
 
+/* Writes the values into JC2FX.ini and keeps the remarks behind them. */
+static void vars_save(void)
+{
+    char ini[MAX_PATH]; snprintf(ini, sizeof ini, "%s\\JC2FX.ini", g_dir); int n = 0;
+    for (int i = 0; i < N_VARS; i++) {
+        char was[300], now[340]; if (!k_vars[i].key) continue;
+        GetPrivateProfileStringA("JC2FX", k_vars[i].key, "", was, sizeof was, ini); if (was[0] && fabsf((float)atof(was) - *k_vars[i].v) < 1e-4f) continue;
+        const char *remark = strchr(was, ';'); snprintf(now, sizeof now, "%g%s%s", *k_vars[i].v, remark ? "   " : "", remark ? remark : "");
+        if (WritePrivateProfileStringA("JC2FX", k_vars[i].key, now, ini)) { n++; logf_("saved: %s=%g", k_vars[i].key, *k_vars[i].v); }
+    }
+    con_printf("%d value(s) saved in JC2FX.ini", n);
+}
 static void con_run(const char *line)
 {
     char a[3][64] = { "", "", "" }; sscanf(line, "%63s %63s %63s", a[0], a[1], a[2]);
@@ -42,6 +75,7 @@ static void con_run(const char *line)
     if (!strcmp(a[0], "shot")) { g_wantShot = TRUE; con_print("captured to JC2FX_Captures"); return; }
     if (!strcmp(a[0], "debug")) { g_dbgView = atoi(a[1]); con_printf("debug view %d (0 = normal picture)", g_dbgView); return; }
     if (!strcmp(a[0], "vars")) { for (int i = 0; i < N_VARS; i++) con_printf("%-12s %7.2f   %s", k_vars[i].name, *k_vars[i].v, k_vars[i].what); return; }
+    if (!strcmp(a[0], "save")) { vars_save(); return; }
     if (!strcmp(a[0], "fps")) { con_printf("%.0f fps possible, effects take %.1f ms on the graphics card", g_workFps, g_gpuMs); return; }
     {
         const char *name = !strcmp(a[0], "set") ? a[1] : a[0], *val = !strcmp(a[0], "set") ? a[2] : a[1];
@@ -49,12 +83,12 @@ static void con_run(const char *line)
             char *e; float v = strtof(val, &e);
             if (val[0] && (e == val || !(v >= k_vars[i].lo && v <= k_vars[i].hi))) { con_printf("%s goes from %g to %g", name, k_vars[i].lo, k_vars[i].hi); return; }
             if (val[0]) { *k_vars[i].v = v; logf_("console: %s = %g", name, v); }
-            con_printf("%s = %g   (%s; until you quit)", name, *k_vars[i].v, k_vars[i].what); return;
+            con_printf("%s = %g   (%s; until you quit - save keeps it)", name, *k_vars[i].v, k_vars[i].what); return;
         }
     }
     char out[4096];
     if (!strcmp(a[0], "help")) {
-        con_print("GRAPHICS\nvars               every graphics value\nset <name> <value> change one, for example: set gi 0.8\nfx                 all effects on / off\nhud                stars, radar and markers on / off\nfps                speed\nprobe              save the 3D scene (F9)\nshot               capture a picture (F11)\nclear              empty the console\nGAME");
+        con_print("GRAPHICS\nvars               every graphics value\nset <name> <value> change one, for example: set gi 0.8\nsave               keep the values in JC2FX.ini\nfx                 all effects on / off\nhud                stars, radar and markers on / off\nfps                speed\nprobe              save the 3D scene (F9)\nshot               capture a picture (F11)\nclear              empty the console\nGAME");
         if (g_modConsole && g_modConsole("help", out, sizeof out)) con_print(out); else con_print("(JC2Mod is not running)");
         return;
     }
@@ -132,8 +166,8 @@ typedef HRESULT (STDMETHODCALLTYPE *PFN_DIState)(void *, DWORD, void *);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_DIData)(void *, DWORD, void *, DWORD *, DWORD);
 static PFN_DIState o_DIState[2]; static PFN_DIData o_DIData[2];
 #define DI_HOOKS(i) \
-    static HRESULT STDMETHODCALLTYPE h_DIState##i(void *d, DWORD n, void *p) { HRESULT hr = o_DIState[i](d, n, p); if (SUCCEEDED(hr) && g_conOpen && p) memset(p, 0, n); return hr; } \
-    static HRESULT STDMETHODCALLTYPE h_DIData##i(void *d, DWORD s, void *p, DWORD *c, DWORD f) { HRESULT hr = o_DIData[i](d, s, p, c, f); if (SUCCEEDED(hr) && g_conOpen && c) *c = 0; return hr; }
+    static HRESULT STDMETHODCALLTYPE h_DIState##i(void *d, DWORD n, void *p) { HRESULT hr = o_DIState[i](d, n, p); if (SUCCEEDED(hr) && g_mute && p) memset(p, 0, n); return hr; } \
+    static HRESULT STDMETHODCALLTYPE h_DIData##i(void *d, DWORD s, void *p, DWORD *c, DWORD f) { HRESULT hr = o_DIData[i](d, s, p, c, f); if (SUCCEEDED(hr) && g_mute && c) *c = 0; return hr; }
 DI_HOOKS(0)
 DI_HOOKS(1)
 static void di_mute(void)
@@ -168,14 +202,21 @@ static BOOL ov_font(void)
 {
     int px = (int)(ov.h / 1080.0f * 18.0f + 0.5f); if (px < 12) px = 12;
     HDC dc = CreateCompatibleDC(NULL); if (!dc) return FALSE;
-    HFONT f = CreateFontA(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, "Consolas"), of = (HFONT)SelectObject(dc, f);
-    TEXTMETRICA tm; GetTextMetricsA(dc, &tm); ov.cw = tm.tmAveCharWidth; ov.ch = tm.tmHeight + 2; ov.aw = 16 * (ov.cw + 2); ov.ah = 6 * (ov.ch + 2);
+    HFONT f[2]; HGDIOBJ of = NULL; int cw[2], ch[2];
+    for (int k = 0; k < 2; k++) {
+        f[k] = CreateFontA(-px * (k + 1), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, "Consolas"); HGDIOBJ o = SelectObject(dc, f[k]); if (!k) of = o;
+        TEXTMETRICA tm; GetTextMetricsA(dc, &tm); cw[k] = tm.tmAveCharWidth; ch[k] = tm.tmHeight + 2 * (k + 1);
+    }
+    ov.cw = cw[0]; ov.ch = ch[0]; ov.bw = cw[1]; ov.bh = ch[1]; ov.aw = 16 * (ov.bw + 2); ov.ah = 6 * (ov.ch + 2) + 6 * (ov.bh + 2);
     BITMAPINFO bi; memset(&bi, 0, sizeof bi); bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = ov.aw; bi.bmiHeader.biHeight = -ov.ah; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
     void *bits = NULL; HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0); BOOL ok = FALSE;
     if (bm && bits) {
         HBITMAP ob = (HBITMAP)SelectObject(dc, bm); SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
         memset(bits, 0, (size_t)ov.aw * ov.ah * 4);
-        for (int c = 0; c < 95; c++) { char s = (char)(32 + c); TextOutA(dc, (c % 16) * (ov.cw + 2) + 1, (c / 16) * (ov.ch + 2) + 1, &s, 1); }
+        for (int k = 0; k < 2; k++) {
+            SelectObject(dc, f[k]);
+            for (int c = 0; c < 95; c++) { char s = (char)(32 + c); TextOutA(dc, (c % 16) * (cw[k] + 2) + 1, (k ? 6 * (ov.ch + 2) : 0) + (c / 16) * (ch[k] + 2) + 1, &s, 1); }
+        }
         GdiFlush();
         unsigned char *a = (unsigned char *)malloc((size_t)ov.aw * ov.ah);
         if (a) {
@@ -188,7 +229,7 @@ static BOOL ov_font(void)
         SelectObject(dc, ob);
     }
     if (bm) DeleteObject(bm);
-    SelectObject(dc, of); DeleteObject(f); DeleteDC(dc);
+    SelectObject(dc, of); DeleteObject(f[0]); DeleteObject(f[1]); DeleteDC(dc);
     return ok;
 }
 static BOOL ov_init(IDXGISwapChain *sc)
@@ -212,7 +253,7 @@ static BOOL ov_init(IDXGISwapChain *sc)
         bl.SrcBlendAlpha = D3D10_BLEND_ZERO; bl.DestBlendAlpha = D3D10_BLEND_ONE; bl.BlendOpAlpha = D3D10_BLEND_OP_ADD; for (int i = 0; i < 8; i++) bl.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
         D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
         D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
-        D3D10_SAMPLER_DESC sd; memset(&sd, 0, sizeof sd); sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; sd.AddressU = sd.AddressV = sd.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D10_FLOAT32_MAX;
+        D3D10_SAMPLER_DESC sd; memset(&sd, 0, sizeof sd); sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; sd.AddressU = sd.AddressV = sd.AddressW = D3D10_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D10_FLOAT32_MAX;
         ID3D10Device_CreateBuffer(od.dev, &bd, NULL, &od.cb); ID3D10Device_CreateBlendState(od.dev, &bl, &od.bs); ID3D10Device_CreateRasterizerState(od.dev, &rd, &od.rs);
         ID3D10Device_CreateDepthStencilState(od.dev, &dd, &od.ds); ID3D10Device_CreateSamplerState(od.dev, &sd, &od.smp);
         HMODULE d3d10 = GetModuleHandleA("d3d10.dll"); if (!d3d10) d3d10 = LoadLibraryA("d3d10.dll");
@@ -236,7 +277,8 @@ static void overlay_frame(IDXGISwapChain *sc)
 {
     if (!g_conCount) con_print("JC2 console - type help");
     con_keys();
-    { static BOOL muted; if (g_conOpen && !muted) { muted = TRUE; di_mute(); } }
+    g_mute = g_conOpen || (g_uiOpen && g_uiOpen());
+    { static BOOL muted; if (g_mute && !muted) { muted = TRUE; di_mute(); } }
     if (!ov_init(sc)) return;
     LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); double t = (double)c.QuadPart / (double)f.QuadPart;
     ov.n = 0;
@@ -247,6 +289,8 @@ static void overlay_frame(IDXGISwapChain *sc)
         if (g_hudOff || !cfg.policeHud) ov.n = start;
         if (g_aimAt) g_aimAt(aim);
     }
+    static OvDraw ui[400];
+    if (g_getUi) { int n = (int)g_getUi(ui, 400); if (!g_hudOff || (g_uiOpen && g_uiOpen())) ov_ui(ui, n); }
     if (g_conOpen) ov_console(t);
     if (!ov.n) return;
     typedef void (STDMETHODCALLTYPE *PFN_Lock)(void *);

@@ -9,7 +9,10 @@ typedef struct {
     float amount, full, last[3], radius, hot, focus; unsigned seeing, searching, disguised; float since, pos[3];
     unsigned zone, stealth, stance; float visible, noise, lit, reflex; unsigned threats;     /* from version 3 on */
 } OvHeat;
-_Static_assert(sizeof(OvContact) == 48 && sizeof(OvHeat) == 124, "layouts shared with JC2Mod");
+/* One shape of JC2Mod's own screens (its ui.rs, Jc2Draw), for a picture 1080 units high. `anchor`: x counts from the left edge, the middle or the right edge. */
+typedef struct { unsigned kind, anchor; float x, y, w, h, color[4], size, pos[3]; char text[100]; } OvDraw;
+_Static_assert(sizeof(OvContact) == 48 && sizeof(OvHeat) == 124 && sizeof(OvDraw) == 156, "layouts shared with JC2Mod");
+enum { D_RECT, D_TEXT, D_LABEL, D_MARK };
 enum { OV_HOSTILE = 1, OV_MARKED = 2, OV_FACING = 4, OV_SEES = 8, OV_SEARCHING = 16, OV_THREAT = 32, OV_SPOTTER = 64 };
 enum { OV_CALM, OV_PURSUIT, OV_SEARCH, OV_HOT };
 
@@ -18,7 +21,8 @@ typedef struct { float rect[4], uv[4], col[4], misc[4]; } OvQuad;
 #define OV_BATCH 1023
 #define OV_QUADS 8192
 
-static struct { UINT w, h; int cw, ch, aw, ah; OvQuad *q; int n; } ov;     /* the screen, a character and the font picture in pixels; the quads */
+/* The screen, a character and the font picture in pixels; the quads. The picture holds the characters twice: normal, and below them twice the size. */
+static struct { UINT w, h; int cw, ch, aw, ah, bw, bh; OvQuad *q; int n; } ov;
 
 /* ------------------------------------------------------------------ console text */
 #define CON_LINES 300
@@ -56,15 +60,18 @@ static void ov_shape(int kind, float cx, float cy, float r, const float *c, floa
     ov_quad(kind, cx - r + 1.5f, cy - r + 1.5f, r * 2, r * 2, dark, alpha * 0.55f, a, b, t);       /* a shadow keeps it readable on any background */
     ov_quad(kind, cx - r, cy - r, r * 2, r * 2, c, alpha, a, b, t);
 }
-static void ov_text(float x, float y, const char *s, const float *c, float alpha)
+/* `k`: the size of a character relative to the normal one. Large text uses the large characters. */
+static void ov_text_k(float x, float y, float k, const char *s, const float *c, float alpha)
 {
-    x = floorf(x); y = floorf(y);
-    for (; *s; s++, x += ov.cw) {
-        int k = *s - 32; if (k <= 0 || k > 94 || ov.n >= OV_QUADS) continue;
-        ov_quad(K_GLYPH, x, y, (float)ov.cw, (float)ov.ch, c, alpha, 0, 0, 0);
-        OvQuad *q = &ov.q[ov.n - 1]; q->uv[0] = ((k % 16) * (ov.cw + 2) + 1) / (float)ov.aw; q->uv[1] = ((k / 16) * (ov.ch + 2) + 1) / (float)ov.ah; q->uv[2] = ov.cw / (float)ov.aw; q->uv[3] = ov.ch / (float)ov.ah;
+    BOOL big = k > 1.15f && ov.bw; int cw = big ? ov.bw : ov.cw, ch = big ? ov.bh : ov.ch, top = big ? 6 * (ov.ch + 2) : 0; float step = ov.cw * k, w = big ? step * ov.bw / (ov.cw * 2.0f) : step, h = big ? ov.ch * k * ov.bh / (ov.ch * 2.0f) : ov.ch * k;
+    y = floorf(y);
+    for (; *s; s++, x += step) {
+        int g = (unsigned char)*s - 32; if (g <= 0 || g > 94 || ov.n >= OV_QUADS) continue;
+        ov_quad(K_GLYPH, floorf(x), y, w, h, c, alpha, 0, 0, 0);
+        OvQuad *q = &ov.q[ov.n - 1]; q->uv[0] = ((g % 16) * (cw + 2) + 1) / (float)ov.aw; q->uv[1] = (top + (g / 16) * (ch + 2) + 1) / (float)ov.ah; q->uv[2] = cw / (float)ov.aw; q->uv[3] = ch / (float)ov.ah;
     }
 }
+static void ov_text(float x, float y, const char *s, const float *c, float alpha) { ov_text_k(floorf(x), y, 1, s, c, alpha); }
 static void ov_label(float cx, float y, const char *s, const float *c, float alpha)
 {
     static const float dark[3] = { 0, 0, 0 }; float x = cx - strlen(s) * ov.cw * 0.5f; ov_text(x + 1, y + 1, s, dark, alpha * 0.7f); ov_text(x, y, s, c, alpha);
@@ -202,6 +209,24 @@ static unsigned ov_hud(const OvHeat *heat, const OvContact *c, int n, double t)
         }
     }
     return aim;
+}
+/* JC2Mod's own screens: the menu, hints, news and marks in the world. */
+static void ov_ui(const OvDraw *d, int n)
+{
+    static const float dark[3] = { 0, 0, 0 }; float s = ov.h / 1080.0f;
+    for (int i = 0; i < n; i++, d++) {
+        float a = d->color[3], x = d->x * s + (d->anchor == 1 ? ov.w * 0.5f : d->anchor == 2 ? (float)ov.w : 0), y = d->y * s, k = d->size / 18.0f;
+        char t[128]; memcpy(t, d->text, sizeof d->text); t[sizeof d->text - 1] = 0;
+        if (d->kind == D_RECT) { if (d->w > 0 && d->h > 0) ov_quad(K_RECT, floorf(x), floorf(y), ceilf(d->w * s), ceilf(d->h * s), d->color, a, 0, 0, 0); }
+        else if (d->kind == D_TEXT || d->kind == D_LABEL) {
+            if (d->kind == D_LABEL) { x -= strlen(t) * ov.cw * k * 0.5f; ov_text_k(x + 1, y + 1, k, t, dark, a * 0.7f); }
+            ov_text_k(x, y, k, t, d->color, a);
+        } else if (d->kind == D_MARK && cam.valid && ov_project(d->pos, 0, &x, &y) && x > 0 && x < ov.w && y > 0 && y < ov.h) {
+            float dx = d->pos[0] - cam.campos[0], dz = d->pos[2] - cam.campos[2], m = sqrtf(dx * dx + dz * dz); size_t l = strlen(t);
+            if (m >= 1000) snprintf(t + l, sizeof t - l, "  %.1f km", m / 1000); else snprintf(t + l, sizeof t - l, "  %.0f m", m);
+            ov_shape(K_DIAMOND, x, y, 7 * s, d->color, a * 0.9f, 0, 0, 0); ov_label(x, y + 10 * s, t, d->color, a * 0.9f);
+        }
+    }
 }
 static void ov_console(double t)
 {
