@@ -7,9 +7,10 @@ typedef struct { float pos[3], dir[3], health, dist; int faction; unsigned flags
 typedef struct {
     unsigned version; int level; unsigned state, seen, stars, mode, contacts, valid;
     float amount, full, last[3], radius, hot, focus; unsigned seeing, searching, disguised; float since, pos[3];
+    unsigned zone, stealth, stance; float visible, noise, lit, reflex; unsigned threats;     /* from version 3 on */
 } OvHeat;
-_Static_assert(sizeof(OvContact) == 48 && sizeof(OvHeat) == 92, "layouts shared with JC2Mod");
-enum { OV_HOSTILE = 1, OV_MARKED = 2, OV_FACING = 4, OV_SEES = 8, OV_SEARCHING = 16 };
+_Static_assert(sizeof(OvContact) == 48 && sizeof(OvHeat) == 124, "layouts shared with JC2Mod");
+enum { OV_HOSTILE = 1, OV_MARKED = 2, OV_FACING = 4, OV_SEES = 8, OV_SEARCHING = 16, OV_THREAT = 32, OV_SPOTTER = 64 };
 enum { OV_CALM, OV_PURSUIT, OV_SEARCH, OV_HOT };
 
 enum { K_RECT, K_GLYPH, K_STAR, K_DIAMOND, K_ARC, K_ARROW, K_MARK, K_DISC, K_CONE };
@@ -131,6 +132,16 @@ static void ov_radar(const OvHeat *h, const OvContact *c, int n, float cx, float
     ov_shape(K_ARROW, cx, cy, rad * 0.10f, k_white, alpha, 0, 0, 0);
     ov_quad(K_DISC, cx - rad / 0.85f, cy - rad / 0.85f, rad * 2 / 0.85f, rad * 2 / 0.85f, h->seeing && h->mode ? k_red : k_grey, 0.6f * alpha, 0, 0, 1.3f / rad);
 }
+/* How well you are hidden, while someone near would attack you on sight: a bar that is full when you stand in daylight. */
+static void ov_hidden(const OvHeat *h, float cx, float y, float s, float alpha)
+{
+    static const char *const names[] = { "standing", "crouched", "in cover", "swimming", "diving", "in the air", "in a vehicle" };
+    static const float back[3] = { 0, 0, 0 };
+    float w = 170 * s, v = h->visible < 0 ? 0 : h->visible > 1 ? 1 : h->visible; const float *col = v > 0.7f ? k_red : v > 0.4f ? k_amber : k_blue; char b[64];
+    ov_quad(K_RECT, cx - w / 2 - 1, y - 1, w + 2, 6 * s + 2, back, 0.45f * alpha, 0, 0, 0);
+    ov_quad(K_RECT, cx - w * v / 2, y, w * v, 6 * s, col, 0.85f * alpha, 0, 0, 0);
+    snprintf(b, sizeof b, "%s %d%%", names[h->stance < 7 ? h->stance : 0], (int)(v * 100 + 0.5f)); ov_label(cx, y + 10 * s, b, k_white, 0.8f * alpha);
+}
 /* Returns the id of the hostile person in the middle of the picture, or 0. */
 static unsigned ov_hud(const OvHeat *heat, const OvContact *c, int n, double t)
 {
@@ -155,6 +166,9 @@ static unsigned ov_hud(const OvHeat *heat, const OvContact *c, int n, double t)
         else snprintf(b, sizeof b, "pursuit");
         ov_label(mid, y + 20 * s, b, col, 0.95f);
     }
+    static float gauge; BOOL sneaking = h.stealth && h.threats && h.mode != OV_PURSUIT && (h.zone || h.mode || h.focus > 0.5f);
+    gauge += ((sneaking ? 1.0f : 0.0f) - gauge) * 0.12f;
+    if (gauge > 0.02f) ov_hidden(&h, cx, ov.h - 92 * s, s, gauge);
     if (see && shown > 0.02f) ov_radar(&h, c, n, mid, y + 150 * s, 88 * s, shown);
 
     unsigned aim = 0; float best = 1e9f, x;
@@ -180,7 +194,11 @@ static unsigned ov_hud(const OvHeat *heat, const OvContact *c, int n, double t)
                     snprintf(b, sizeof b, "%.0f m", k->dist); ov_label(x, y - 28 * s, b, k->flags & OV_SEES ? k_red : k->flags & OV_FACING ? k_amber : k_white, a);
                 } else ov_shape(K_ARROW, cx + sinf(ang) * ov.h * 0.40f, cy - cosf(ang) * ov.h * 0.40f, 11 * s, marked ? k_amber : k_blue, a, ang, 0, 0);
             }
-            if (k->notice > 0.08f && h.mode != OV_PURSUIT) ov_quad(K_ARC, cx - ov.h * 0.17f, cy - ov.h * 0.17f, ov.h * 0.34f, ov.h * 0.34f, k->notice > 0.75f ? k_amber : k_white, 0.25f + 0.6f * k->notice, ang, 0.05f + 0.16f * k->notice, 0.018f);
+            if ((k->flags & OV_SPOTTER) && h.reflex > 0.0f) {      /* the one to silence while the time runs slowly */
+                float w = 120 * s; ov_quad(K_ARC, cx - ov.h * 0.17f, cy - ov.h * 0.17f, ov.h * 0.34f, ov.h * 0.34f, k_red, 0.95f, ang, 0.22f, 0.03f);
+                if (in) { ov_shape(K_MARK, x, y, 13 * s, k_red, 1, 0, 0, 0); snprintf(b, sizeof b, "%.0f m", k->dist); ov_label(x, y - 34 * s, b, k_red, 1); }
+                ov_quad(K_RECT, cx - w * h.reflex, cy + ov.h * 0.19f, 2 * w * h.reflex, 3 * s, k_red, 0.9f, 0, 0, 0);
+            } else if (k->notice > 0.08f && h.mode != OV_PURSUIT) ov_quad(K_ARC, cx - ov.h * 0.17f, cy - ov.h * 0.17f, ov.h * 0.34f, ov.h * 0.34f, k->notice > 0.75f ? k_amber : k_white, 0.25f + 0.6f * k->notice, ang, 0.05f + 0.16f * k->notice, 0.018f);
         }
     }
     return aim;

@@ -151,6 +151,12 @@ never entered, and Alt+Tab switches at once. The mouse is locked to the picture 
 - When the new shaders do not compile, JC2FX uses the v4.48 shaders with their own pass order. `JC2FX.log` says so.
 - `tests/offline_frame.py` runs the shaders on an F11 capture without the game.
 
+**New in v4.51: stealth display** (needs JC2Mod 1.4)
+
+- While someone near would attack you on sight, a bar at the bottom shows how well you can be seen.
+- Arcs around the middle of the screen point at guards who are noticing you and grow with it.
+- The guard who finds you is marked in red while the time runs slowly.
+
 **New in v4.50: police display and console** (needs JC2Mod 1.3)
 - **Stars** show the heat: white in a pursuit, blinking in a search, red in a hot area.
 - **Radar** shows the hostile people around you and where each one looks. Red sees you, amber searches, blue does not know.

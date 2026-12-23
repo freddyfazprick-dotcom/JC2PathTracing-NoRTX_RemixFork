@@ -43,7 +43,7 @@ int main(int argc, char **argv)
         ov_around(right, from, &x, &z); assert(fabsf(x - 30) < 0.01f && fabsf(z) < 0.01f);
     }
 
-    OvHeat h = { .version = 2, .level = 4, .valid = 1, .stars = 4, .amount = 70, .full = 100, .pos = { 100, 10, 50 }, .radius = 70 };
+    OvHeat h = { .version = 3, .level = 4, .valid = 1, .stars = 4, .amount = 70, .full = 100, .pos = { 100, 10, 50 }, .radius = 70 };
     cam.campos[0] = 100; cam.campos[1] = 12; cam.campos[2] = 45; look(0, -0.08f);
     OvContact c[8] = { 0 }; float at[8][4] = { { 104, 78, 3.0f, 0 }, { 88, 95, 2.4f, 0 }, { 130, 60, 4.0f, 0 }, { 70, 40, 1.2f, 0 }, { 118, 130, 0, 0 }, { 160, 20, 5, 0 }, { 100, 300, 3, 0 }, { 95, 62, 1, 1 } };
     for (int i = 0; i < 8; i++) {
@@ -66,6 +66,14 @@ int main(int argc, char **argv)
     h.mode = OV_HOT; h.hot = 61.3f; h.radius = 210; h.focus = 1; h.searching = 0;
     for (int i = 0; i < 90; i++) { ov.n = 0; ov_hud(&h, c, 8, 0.1); }
     save(argv[1], "hot");
+
+    /* Sneaking in a restricted zone, and the moment someone finds you. */
+    OvHeat z = h; z.mode = OV_CALM; z.focus = 0; z.zone = 1; z.stealth = 1; z.stance = 1; z.visible = 0.38f; z.threats = 3; int base = 0;
+    for (int i = 0; i < 90; i++) { ov.n = 0; ov_hud(&z, c, 8, 0.1); } save(argv[1], "sneak"); base = ov.n; assert(base > 0);
+    z.stance = 99; z.visible = 7; ov.n = 0; ov_hud(&z, c, 8, 0.1);
+    for (int i = 0; i < ov.n; i++) if (ov.q[i].misc[0] == K_RECT) assert(ov.q[i].rect[2] <= 173);
+    z.mode = OV_PURSUIT; z.stars = 1; z.reflex = 0.7f; c[0].flags |= OV_SPOTTER | OV_SEES; for (int i = 0; i < 90; i++) { ov.n = 0; ov_hud(&z, c, 8, 0.1); } save(argv[1], "spotted");
+    c[0].flags &= ~(unsigned)(OV_SPOTTER | OV_SEES);
 
     /* The one in the middle of the picture is found; nobody is when all are off to the side. */
     c[4].pos[0] = 100; c[4].pos[2] = 80; look(0, atan2f(11.1f - 12, 35)); assert(ov_hud(&h, c, 8, 0) == 5); look(2.6f, 0); assert(ov_hud(&h, c, 8, 0) == 0); look(0, 0);

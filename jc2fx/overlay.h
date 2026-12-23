@@ -241,7 +241,7 @@ static void overlay_frame(IDXGISwapChain *sc)
     LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); double t = (double)c.QuadPart / (double)f.QuadPart;
     ov.n = 0;
     static OvContact people[96]; OvHeat heat; memset(&heat, 0, sizeof heat);
-    if (g_getHeat && g_getHeat(&heat, sizeof heat) && heat.valid && heat.version == 2) {
+    if (g_getHeat && g_getHeat(&heat, sizeof heat) && heat.valid && heat.version >= 2) {
         int n = g_getContacts ? (int)g_getContacts(people, 96) : 0, start = ov.n;
         unsigned aim = ov_hud(&heat, people, n, t);
         if (g_hudOff || !cfg.policeHud) ov.n = start;
