@@ -136,6 +136,21 @@ never entered, and Alt+Tab switches at once. The mouse is locked to the picture 
 - **Scene probe (F9)**: saves every vertex. Before, two of each triangle's three were missing on DXVK. File version 2.
 - `JC2FX.log` says every 10 s for how many frames the camera was known.
 
+## v4.49 - light, air and film look, at a lower cost
+- **Skylight in the shade** (`SkyLight`): JC2 lights shade with one weak flat colour, so shade was almost black under a bright
+  sky. Shade is now raised toward a share of the measured sky brightness, held back by the ambient occlusion. Surfaces in the
+  sun stay as they are, and nights stay dark.
+- **Sunlit air** (`SunlitAir`): the air in front of each pixel scatters sunlight toward the camera, with shafts behind trees and
+  roofs. It replaces `SunShafts`. The haze (`AerialPerspective`) lies in the valleys.
+- **Light through leaves** (`LeafGlow`), **coloured bounce light** (`GIColour`), **film response and halation** (`FilmLook`), `Vibrance`.
+- **Sun shadows** no longer darken pixels that the game has already shaded, which left dark patches on distant hills.
+- **Fades made of dots**: JC2 fades models with a dot pattern. Such dots are now averaged with their neighbours.
+- **Cost**: GI, AO and reflections are traced for half of the pixels per frame, in a checkerboard. History targets are swapped
+  instead of copied, the glare kernel runs at quarter size, and the sun is no longer searched for when the game gives it.
+- **Frame budget**: `TargetFPS` is 50. Below it, rays go down to one per traced pixel, then reflections go off.
+- When the new shaders do not compile, JC2FX uses the v4.48 shaders with their own pass order. `JC2FX.log` says so.
+- `tests/offline_frame.py` runs the shaders on an F11 capture without the game.
+
 ## Building
 ```bash
 zig cc -target x86-windows-gnu -shared -O2 -Wall -Wextra -Wno-unused-parameter -o dxgi.dll jc2fx.c dxgi.def

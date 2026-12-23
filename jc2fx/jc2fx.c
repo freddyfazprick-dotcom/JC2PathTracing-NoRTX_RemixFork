@@ -30,8 +30,7 @@
 #include <math.h>
 #include "jc2fx_effects.h"
 #include "camlink.h"
-#include "jc2fx_effects_safe.h"
-#include "jc2fx_effects_v431.h"
+#include "jc2fx_effects_v448.h"
 
 /* ================================================================== logging & config */
 static FILE *g_log;
@@ -40,6 +39,7 @@ static LARGE_INTEGER g_t0;           /* v4.26: process start-up time (JC2FX load
 static struct {
     int mode, gi, refl, depth, debug;
     float sharpen, vignette, giStrength, aoStrength, rayLength, thickness, reflStrength, nearPlane, fov, temporalMax;
+    float skyLight, sunAir, vibrance, leafGlow, film, giColour;
     float visibility, aerial, glare, adapt, night, chroma, shafts, contact;
     int aa, deband, camLink, taa;
     int depthFallback;
@@ -71,9 +71,9 @@ static void load_config(void)
     cfg.refl = GetPrivateProfileIntA("JC2FX", "Reflections", 1, ini);
     cfg.depth = GetPrivateProfileIntA("JC2FX", "Depth", 1, ini);
     cfg.debug = GetPrivateProfileIntA("JC2FX", "Debug", 0, ini); g_dbgView = cfg.debug;
-    cfg.sharpen = ini_float(ini, "Sharpen", "0.6");
+    cfg.sharpen = ini_float(ini, "Sharpen", "0.5");
     cfg.vignette = ini_float(ini, "Vignette", "0.0");
-    cfg.giStrength = ini_float(ini, "GIStrength", "0.5");
+    cfg.giStrength = ini_float(ini, "GIStrength", "0.8");
     cfg.aoStrength = ini_float(ini, "AOStrength", "0.45");
     cfg.rayLength = ini_float(ini, "RayLength", "6.0");
     cfg.thickness = ini_float(ini, "Thickness", "0.6");
@@ -81,8 +81,14 @@ static void load_config(void)
     cfg.nearPlane = ini_float(ini, "DepthNear", "0.25");
     cfg.fov = ini_float(ini, "FOV", "60");
     cfg.temporalMax = ini_float(ini, "TemporalMax", "32");
-    cfg.visibility = ini_float(ini, "VisibilityKm", "60");
-    cfg.aerial = ini_float(ini, "AerialPerspective", "0.0");
+    cfg.visibility = ini_float(ini, "VisibilityKm", "20");
+    cfg.aerial = ini_float(ini, "AerialPerspective", "0.5");
+    cfg.skyLight = ini_float(ini, "SkyLight", "1.2");
+    cfg.sunAir = ini_float(ini, "SunlitAir", "1.0");
+    cfg.vibrance = ini_float(ini, "Vibrance", "0.15");
+    cfg.leafGlow = ini_float(ini, "LeafGlow", "1.0");
+    cfg.film = ini_float(ini, "FilmLook", "0.7");
+    cfg.giColour = ini_float(ini, "GIColour", "0.75");
     cfg.glare = ini_float(ini, "EyeGlare", "0.5");
     cfg.adapt = ini_float(ini, "EyeAdaptation", "0.0");      /* the engine adapts already (v11): no double adaptation */
     cfg.night = ini_float(ini, "NightVision", "0.35");
@@ -92,7 +98,7 @@ static void load_config(void)
     cfg.depthFallback = GetPrivateProfileIntA("JC2FX", "DepthAtPresent", 1, ini);
     cfg.lutStrength = ini_float(ini, "ColourGrading", "1.0");     /* only if JC2FX_LUT.cube is present */
     cfg.grain = ini_float(ini, "SensorNoise", "0");               /* v4.43: off by default - it read as grain in dark scenes */
-    cfg.lensCA = ini_float(ini, "ChromaticAberration", "0.5");
+    cfg.lensCA = ini_float(ini, "ChromaticAberration", "0");
     cfg.borderless = GetPrivateProfileIntA("JC2FX", "BorderlessFix", 1, ini);
     cfg.hueTM = GetPrivateProfileIntA("JC2FX", "StableColour", 1, ini);
     cfg.hueTM = GetPrivateProfileIntA("JC2FX", "ToneMapper", cfg.hueTM ? 1 : 0, ini);   /* 0 Fox filmic, 1 stable colour, 2 ACES, 3 AgX */
@@ -102,9 +108,9 @@ static void load_config(void)
     cfg.camLink = GetPrivateProfileIntA("JC2FX", "CameraLink", 1, ini);
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
     cfg.contact = ini_float(ini, "ContactShadows", "0.6");
-    cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 4, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
+    cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 2, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
     cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
-    cfg.targetFps = ini_float(ini, "TargetFPS", "60");
+    cfg.targetFps = ini_float(ini, "TargetFPS", "50");
     cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
     cfg.farShadows = ini_float(ini, "FarShadows", "1.0");
     cfg.timeSun = GetPrivateProfileIntA("JC2FX", "TimeOfDaySun", 1, ini);
@@ -124,8 +130,8 @@ static void load_config(void)
           "RayLength=%.1f Thickness=%.2f ReflStrength=%.2f DepthNear=%.2f FOV=%.1f TemporalMax=%.0f Debug=%d",
           cfg.mode, cfg.gi, cfg.refl, cfg.depth, cfg.sharpen, cfg.vignette, cfg.giStrength, cfg.aoStrength, cfg.rayLength,
           cfg.thickness, cfg.reflStrength, cfg.nearPlane, cfg.fov, cfg.temporalMax, cfg.debug);
-    logf_("physical: VisibilityKm=%.0f AerialPerspective=%.2f EyeGlare=%.2f EyeAdaptation=%.2f NightVision=%.2f ColourAdaptation=%.2f AntiAliasing=%d SunShafts=%.2f Deband=%d",
-          cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt, cfg.night, cfg.chroma, cfg.aa, cfg.shafts, cfg.deband);
+    logf_("physical: VisibilityKm=%.0f AerialPerspective=%.2f EyeGlare=%.2f EyeAdaptation=%.2f NightVision=%.2f ColourAdaptation=%.2f AntiAliasing=%d SunShafts=%.2f Deband=%d SkyLight=%.2f SunlitAir=%.2f Vibrance=%.2f",
+          cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt, cfg.night, cfg.chroma, cfg.aa, cfg.shafts, cfg.deband, cfg.skyLight, cfg.sunAir, cfg.vibrance);
 }
 
 /* ================================================================== real dxgi.dll + forwarded exports */
@@ -1167,12 +1173,13 @@ typedef HRESULT (WINAPI *PFN_MaskEnableAll)(D3D10_STATE_BLOCK_MASK *);
 typedef struct { ID3D10Texture2D *tex; ID3D10RenderTargetView *rtv; ID3D10ShaderResourceView *srv; UINT w, h; } RT;
 enum { RT_DEPTH, RT_ND, RT_RAD, RT_GIRAW, RT_REFLRAW, RT_ACCGI, RT_ACCREFL, RT_META, RT_HISTGI, RT_HISTREFL, RT_PREVMETA, RT_DENA, RT_DENB,
        RT_BENTRAW, RT_ACCBENT, RT_HISTBENT,   /* v4.32 GTAO bent normal: raw, accumulated, history */
-       RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_COUNT };
+       RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_LIGHT, RT_LENS, RT_COUNT };
 #define RT_EFFECTS_END RT_HDR
+enum { CB_LINK = 84, CB_LOOK = 88, CB_LIGHTS = 96 };       /* effect constants, in floats: reprojection and light count, look and film, lights */
 enum { PS_PREPARE, PS_TRACEGI, PS_TRACEREFL, PS_TEMPORAL, PS_STORE, PS_DEN1, PS_DEN2, PS_DEN3, PS_COMPOSITE, PS_TINT,
-       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_DEPTHCOPY, PS_COUNT };
+       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_LIGHT, PS_LENS, PS_DEPTHCOPY, PS_COUNT };
 static const char *k_ps_names[PS_COUNT] = { "PS_Prepare", "PS_TraceGI", "PS_TraceRefl", "PS_Temporal", "PS_Store", "PS_Den1", "PS_Den2", "PS_Den3",
-                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", NULL };
+                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", "PS_Light", "PS_Lens", NULL };
 
 static const char k_depthcopy_src[] =
     "Texture2D<float> d : register(t0);\n"
@@ -1180,6 +1187,7 @@ static const char k_depthcopy_src[] =
 
 static struct {
     BOOL ready, failed, effects;
+    BOOL legacy;                              /* the v4.48 shaders are in use, with their own pass order */
     ID3D10Device *dev;
     ID3D10Texture2D *scene; ID3D10ShaderResourceView *sceneSRV;
     ID3D10RenderTargetView *bbRTV;
@@ -1359,15 +1367,13 @@ static BOOL fx_init(IDXGISwapChain *sc)
     PFN_D3DCompile compile = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : NULL;
     if (!compile) { logf_("no D3DCompile available"); return FALSE; }
     /* v4.22: the effect shaders come from the shader cache when it matches this build; otherwise they are compiled.
-       If the current effect source does not compile on this PC, the v4.20 shaders (known to compile) are used. */
+       If the current effect source does not compile on this PC, the v4.48 shaders (known to compile) are used. */
+    fx.legacy = FALSE;
     if (!fx_build_shaders(compile, k_fx_src, "current")) {
         fx_release_shaders();
-        logf_("the v4.32 effect shaders failed to compile (see above) - falling back to the v4.31 effect shaders (no GTAO)");
-        if (!fx_build_shaders(compile, k_fx_src_431, "v4.31 fallback")) {
-            fx_release_shaders();
-            logf_("the v4.31 effect shaders failed too - falling back to the v4.20 effect shaders");
-            if (!fx_build_shaders(compile, k_fx_src_safe, "v4.20 fallback")) { logf_("core shaders unavailable"); return FALSE; }
-        }
+        logf_("the current effect shaders failed to compile (see above) - using the v4.48 effect shaders and pass order");
+        fx.legacy = TRUE;
+        if (!fx_build_shaders(compile, k_fx_src_448, "v4.48 fallback")) { logf_("core shaders unavailable"); return FALSE; }
     }
     fx.ps[PS_DEPTHCOPY] = compile_ps(compile, k_depthcopy_src, strlen(k_depthcopy_src), "PS");
 
@@ -1376,7 +1382,7 @@ static BOOL fx_init(IDXGISwapChain *sc)
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sPoint);
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sLinear);
     D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = 336 + 16 + 32 * 32; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+    bd.ByteWidth = (CB_LIGHTS + 32 * 8) * 4; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
     D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
     D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
     D3D10_BLEND_DESC bld; memset(&bld, 0, sizeof bld); for (int i = 0; i < 8; i++) bld.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
@@ -1395,17 +1401,22 @@ static BOOL fx_init(IDXGISwapChain *sc)
         !rt_create(&fx.rt[RT_ADAPT0], 3, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1) ||
         !rt_create(&fx.rt[RT_ADAPT1], 3, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 1) ||
         !rt_create(&fx.rt[RT_SHAFT], fx.w / 2, fx.h / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 1) ||
+        !rt_create(&fx.rt[RT_LENS], fx.w / 4, fx.h / 4, DXGI_FORMAT_R16G16B16A16_FLOAT, 1) ||
         !rt_create(&fx.rt[RT_LDR], fx.w, fx.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1) ||
         !rt_create(&fx.rt[RT_HIST0], fx.w, fx.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1) ||
         !rt_create(&fx.rt[RT_HIST1], fx.w, fx.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1)) { logf_("camera/eye render targets failed"); return FALSE; }
     { float z[4] = {0, 0, 0, 0}; ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[RT_ADAPT0].rtv, z); ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[RT_ADAPT1].rtv, z); }
     QueryPerformanceFrequency(&fx.qpf); QueryPerformanceCounter(&fx.lastT);
     fx.effects = (cfg.gi || cfg.refl) && fx.ps[PS_DEPTHCOPY] && fx.ps[PS_PREPARE] && fx.ps[PS_TRACEGI] && fx.ps[PS_TRACEREFL] &&
-                 fx.ps[PS_TEMPORAL] && fx.ps[PS_STORE] && fx.ps[PS_DEN1] && fx.ps[PS_DEN2] && fx.ps[PS_DEN3];
+                 fx.ps[PS_TEMPORAL] && fx.ps[PS_DEN1] && fx.ps[PS_DEN2] && (fx.legacy ? fx.ps[PS_STORE] && fx.ps[PS_DEN3] : fx.ps[PS_LIGHT] != NULL);
     if (fx.effects) {
         UINT hw = fx.w / 2, hh = fx.h / 2;
         BOOL ok = rt_create(&fx.rt[RT_DEPTH], fx.w, fx.h, DXGI_FORMAT_R32_FLOAT, 1) && rt_create(&fx.rt[RT_RAD], hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
-        for (int i = RT_ND; ok && i < RT_EFFECTS_END; i++) if (i != RT_RAD) ok = rt_create(&fx.rt[i], hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
+        for (int i = RT_ND; ok && i < RT_EFFECTS_END; i++) if (i != RT_RAD) {
+            BOOL traced = i == RT_GIRAW || i == RT_REFLRAW || i == RT_BENTRAW;       /* half the pixels, in a checkerboard */
+            ok = rt_create(&fx.rt[i], traced && !fx.legacy ? (hw + 1) / 2 : hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
+        }
+        ok = ok && rt_create(&fx.rt[RT_LIGHT], fx.w / 8, fx.h / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
         if (!ok) { logf_("effect render targets failed: GI/reflections off"); for (int i = 0; i < RT_EFFECTS_END; i++) rt_release(&fx.rt[i]); fx.effects = FALSE; }
         else { float z[4] = {0, 0, 0, 0}; for (int i = RT_ND; i < RT_EFFECTS_END; i++) ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[i].rtv, z); }
     } else if (cfg.gi || cfg.refl) logf_("effect shaders unavailable: GI/reflections off");
@@ -1517,7 +1528,7 @@ static void fb_check(void)
 static void fx_render_inner(IDXGISwapChain *sc);
 /* v4.12 frame capture (F11): the game's colour image before JC2FX, the scene depth JC2FX uses, the final image and the
    constants, written next to the game as JC2FX_capture_NNN_*.raw + .txt, so effects can be tested offline on a real frame */
-static float g_lastCB[84];
+static float g_lastCB[CB_LIGHTS];
 static BOOL read_tex(ID3D10Texture2D *src, const char *path, UINT bpp)
 {
     D3D10_TEXTURE2D_DESC d; ID3D10Texture2D_GetDesc(src, &d);
@@ -1662,7 +1673,7 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
         if (f) {
             fprintf(f, "width %u\nheight %u\nscene rgba8 (game colour before JC2FX)\ndepth_valid %d (r32f, reversed-Z as JC2 stores it)\nframe %llu\nconstants",
                     fx.w, fx.h, b, fx.frames);
-            for (int k = 0; k < 84; k++) fprintf(f, "%s%.9g", k % 4 ? " " : "\n", g_lastCB[k]);
+            for (int k = 0; k < CB_LIGHTS; k++) fprintf(f, "%s%.9g", k % 4 ? " " : "\n", g_lastCB[k]);
             fprintf(f, "\n"); fclose(f);
         }
         logf_("frame capture %03d: scene %s, depth %s", idx, a ? "saved" : "FAILED", b ? "saved" : "not available (no scene depth this frame)");
@@ -1761,7 +1772,7 @@ static double g_passMs[PS_COUNT]; static unsigned g_passN;   /* since the last p
 static int g_gqi, g_gqOk = -1;
 static int g_refresh; static float g_autoCap, g_workFps;   /* v4.43 frame pacing (see frame_pace) */
 static void frame_pace_decide(void);
-static float g_gpuMs = -1.0f, g_gpuMsMax, g_raysNow = 4.0f;
+static float g_gpuMs = -1.0f, g_gpuMsMax, g_raysNow = 4.0f;      /* 0 = the lowest step: one ray and no reflections */
 static double g_ftSum, g_ftWorst, g_winSum; static unsigned g_ftN, g_ftSlow, g_winN, g_budgetDown, g_budgetUp;
 static unsigned long long g_holdUntil, g_holdFrames = 600;
 static double g_downAvg; static BOOL g_checkGain; static unsigned g_noGain;
@@ -1839,11 +1850,11 @@ static void budget_decide(void)
     double avg = g_winSum / g_winN, target = cfg.targetFps > 1.0f ? 1.0 / cfg.targetFps : 0.0;
     g_winSum = 0; g_winN = 0;
     BOOL slow = target > 0 && avg > target * 1.08;                       /* 8 % margin: vsync jitter is not "slow" */
-    BOOL fxMatters = g_gpuMs > avg * 1000.0 * 0.25;                       /* v4.43: JC2FX is at least a quarter of the frame (measured) */
+    BOOL fxMatters = g_gpuMs > avg * 1000.0 * 0.15;                       /* JC2FX is a real share of the frame (measured) */
     BOOL overCap = cfg.budgetMs > 0 && g_gpuMs > cfg.budgetMs;
     if (g_checkGain) {                                                    /* judge the last step down */
         g_checkGain = FALSE;
-        if (!overCap && avg > g_downAvg * 0.95) {                         /* < 5 % faster: JC2FX was not the limit */
+        if (!overCap && avg > g_downAvg * 0.97) {                         /* < 3 % faster: JC2FX was not the limit */
             g_raysNow += 1.0f; g_noGain++;                                /* give the quality back and wait */
             g_holdUntil = fx.frames + g_holdFrames;
             if (g_holdFrames < 7200) g_holdFrames *= 2;
@@ -1851,7 +1862,7 @@ static void budget_decide(void)
         }
     }
     if ((slow && fxMatters && fx.frames >= g_holdUntil) || overCap) {
-        if (g_raysNow > 2.0f || (overCap && g_raysNow > 1.0f)) {         /* v4.43: never below 2 rays for the frame rate (1 ray = grain) */
+        if (g_raysNow > (fx.legacy ? 1.0f : 0.0f)) {
             g_raysNow -= 1.0f; g_budgetDown++;
             g_downAvg = avg; g_checkGain = !overCap;
             g_holdUntil = fx.frames + g_holdFrames;
@@ -1981,10 +1992,10 @@ static void fx_render_inner(IDXGISwapChain *sc)
                         cl ? cam.nearZ : cfg.nearPlane, 2000.0f,
                         cfg.giStrength, cfg.aoStrength, cfg.rayLength, cfg.thickness,
                         (float)(fx.frames % 100000), cfg.reflStrength, cfg.sharpen, cfg.vignette,
-                        (float)(cfg.gi && live), (float)(cfg.refl && live), cfg.temporalMax, (float)g_dbgView,
+                        (float)(cfg.gi && live), (float)(cfg.refl && live && g_raysNow > 0.5f), cfg.temporalMax, (float)g_dbgView,
                         cfg.visibility, cfg.aerial, cfg.glare, cfg.adapt,
                         dt, cfg.night, cfg.chroma, (float)live,
-                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, g_raysNow,
+                        (float)cfg.aa, cfg.shafts, (float)cfg.deband, g_raysNow < 1.0f ? 1.0f : g_raysNow,
                         cam.axis[0][0], cam.axis[0][1], cam.axis[0][2], cam.campos[0],
                         cam.axis[1][0], cam.axis[1][1], cam.axis[1][2], cam.campos[1],
                         cam.axis[2][0], cam.axis[2][1], cam.axis[2][2], cam.campos[2],
@@ -2002,8 +2013,13 @@ static void fx_render_inner(IDXGISwapChain *sc)
             static float lights[64][4];
             int nl = live ? select_lights(lights) : 0;
             float lt[4] = { (float)(cl && cam.prevValid && live), (float)nl, cfg.gameLights / (cfg.giStrength > 0.01f ? cfg.giStrength : 0.01f), (float)cfg.lightShadows };
-            memcpy(p + 84, lt, sizeof lt);
-            memcpy(p + 88, lights, sizeof lights);
+            /* Skylight follows the sun: full by day, a quarter at night so nights stay dark. */
+            float up = cl && cam.sunValid ? cam.sun[1] : 0.0f, t = (up + 0.05f) / 0.17f; t = t < 0 ? 0 : t > 1 ? 1 : t;
+            float day = cl && cam.sunValid ? 0.25f + 0.75f * t * t * (3.0f - 2.0f * t) : 0.6f;
+            float look[8] = { cfg.skyLight * day, cfg.sunAir, cfg.vibrance, up, cfg.leafGlow, cfg.film, cfg.giColour, 0.0f };
+            memcpy(p + CB_LINK, lt, sizeof lt); memcpy(p + CB_LOOK, look, sizeof look);
+            memcpy(p + (fx.legacy ? CB_LOOK : CB_LIGHTS), lights, sizeof lights);
+            memcpy(g_lastCB + CB_LINK, lt, sizeof lt); memcpy(g_lastCB + CB_LOOK, look, sizeof look);
         }
         ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
     }
@@ -2020,23 +2036,38 @@ static void fx_render_inner(IDXGISwapChain *sc)
         ID3D10Device_GenerateMips(fx.dev, r[RT_RAD].srv);
         ID3D10ShaderResourceView *s2[2] = { r[RT_ND].srv, r[RT_RAD].srv };
         ID3D10RenderTargetView *og[2] = { r[RT_GIRAW].rtv, r[RT_BENTRAW].rtv };
-        if (cfg.gi) run_pass(PS_TRACEGI, 2, og, hw, hh, 2, s2);
-        if (cfg.refl) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, hw, hh, 2, s2);
+        UINT tw = fx.legacy ? hw : (hw + 1) / 2;
+        if (cfg.gi) run_pass(PS_TRACEGI, 2, og, tw, hh, 2, s2);
+        if (cfg.refl && g_raysNow > 0.5f) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, tw, hh, 2, s2);
         ID3D10RenderTargetView *o4[4] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv, r[RT_ACCBENT].rtv };
         ID3D10ShaderResourceView *s10[10] = { r[RT_GIRAW].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
                                               NULL, r[RT_BENTRAW].srv, r[RT_HISTBENT].srv };   /* t7 is the colour LUT slot */
         run_pass(PS_TEMPORAL, 4, o4, hw, hh, 10, s10);
-        ID3D10RenderTargetView *h4[4] = { r[RT_HISTGI].rtv, r[RT_HISTREFL].rtv, r[RT_PREVMETA].rtv, r[RT_HISTBENT].rtv };
-        ID3D10ShaderResourceView *a4[4] = { r[RT_ACCGI].srv, r[RT_ACCREFL].srv, r[RT_META].srv, r[RT_ACCBENT].srv };
-        run_pass(PS_STORE, 4, h4, hw, hh, 4, a4);
+        if (fx.legacy) {
+            ID3D10RenderTargetView *h4[4] = { r[RT_HISTGI].rtv, r[RT_HISTREFL].rtv, r[RT_PREVMETA].rtv, r[RT_HISTBENT].rtv };
+            ID3D10ShaderResourceView *a4[4] = { r[RT_ACCGI].srv, r[RT_ACCREFL].srv, r[RT_META].srv, r[RT_ACCBENT].srv };
+            run_pass(PS_STORE, 4, h4, hw, hh, 4, a4);
+        }
         ID3D10ShaderResourceView *d1[3] = { r[RT_ACCGI].srv, r[RT_ND].srv, r[RT_META].srv };
         run_pass(PS_DEN1, 1, &r[RT_DENA].rtv, hw, hh, 3, d1);
         ID3D10ShaderResourceView *d2[3] = { r[RT_DENA].srv, r[RT_ND].srv, r[RT_META].srv };
         run_pass(PS_DEN2, 1, &r[RT_DENB].rtv, hw, hh, 3, d2);
-        ID3D10ShaderResourceView *d3[3] = { r[RT_DENB].srv, r[RT_ND].srv, r[RT_META].srv };
-        run_pass(PS_DEN3, 1, &r[RT_DENA].rtv, hw, hh, 3, d3);
-        ID3D10ShaderResourceView *c6[6] = { fx.sceneSRV, r[RT_DENA].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv, r[RT_ACCBENT].srv };
-        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 6, c6);
+        int gi = RT_DENB;
+        if (fx.legacy) {
+            ID3D10ShaderResourceView *d3[3] = { r[RT_DENB].srv, r[RT_ND].srv, r[RT_META].srv };
+            run_pass(PS_DEN3, 1, &r[RT_DENA].rtv, hw, hh, 3, d3); gi = RT_DENA;
+        } else {
+            run_pass(PS_LIGHT, 1, &r[RT_LIGHT].rtv, fx.w / 8, fx.h / 8, 2, s2);
+            ID3D10Device_OMSetRenderTargets(fx.dev, 0, NULL, NULL);
+            ID3D10Device_GenerateMips(fx.dev, r[RT_LIGHT].srv);
+        }
+        ID3D10ShaderResourceView *c9[9] = { fx.sceneSRV, r[gi].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv, r[RT_ACCBENT].srv,
+                                            r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv, NULL, r[RT_LIGHT].srv };      /* last frame's adaptation holds the sky colour */
+        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 9, c9);
+        if (!fx.legacy) {                                            /* this frame's result becomes the history: swap instead of copying */
+            static const int pair[4][2] = { { RT_ACCGI, RT_HISTGI }, { RT_ACCREFL, RT_HISTREFL }, { RT_META, RT_PREVMETA }, { RT_ACCBENT, RT_HISTBENT } };
+            for (int i = 0; i < 4; i++) { RT t = r[pair[i][0]]; r[pair[i][0]] = r[pair[i][1]]; r[pair[i][1]] = t; }
+        }
     } else {
         ID3D10ShaderResourceView *c1[1] = { fx.sceneSRV };          /* sharpening only before the camera/eye chain (no depth yet) */
         run_pass(PS_COMPOSITE, 1, &fx.rt[RT_HDR].rtv, fx.w, fx.h, 1, c1);
@@ -2050,14 +2081,15 @@ static void fx_render_inner(IDXGISwapChain *sc)
         ID3D10ShaderResourceView *a4[4] = { r[RT_GLARE].srv, r[RT_ADAPT0 + prev].srv, r[RT_HDR].srv, depth };
         run_pass(PS_ADAPT, 1, &r[RT_ADAPT0 + cur].rtv, 3, 1, 4, a4);
         ID3D10ShaderResourceView *s3[3] = { r[RT_GLARE].srv, r[RT_ADAPT0 + cur].srv, depth };
-        if (cfg.shafts > 0.0f) run_pass(PS_SHAFTS, 1, &r[RT_SHAFT].rtv, fx.w / 2, fx.h / 2, 3, s3);
-        ID3D10ShaderResourceView *f5[5] = { r[RT_HDR].srv, r[RT_GLARE].srv, r[RT_ADAPT0 + cur].srv, depth, r[RT_SHAFT].srv };
+        if (fx.legacy ? cfg.shafts > 0.0f : live && cfg.sunAir > 0.0f) run_pass(PS_SHAFTS, 1, &r[RT_SHAFT].rtv, fx.w / 2, fx.h / 2, 3, s3);
+        if (!fx.legacy) run_pass(PS_LENS, 1, &r[RT_LENS].rtv, fx.w / 4, fx.h / 4, 1, &r[RT_GLARE].srv);
+        ID3D10ShaderResourceView *f6[6] = { r[RT_HDR].srv, r[RT_GLARE].srv, r[RT_ADAPT0 + cur].srv, depth, r[RT_SHAFT].srv, r[RT_LENS].srv };
         if (cfg.aa) {
-            run_pass(PS_FINAL, 1, &r[RT_LDR].rtv, fx.w, fx.h, 5, f5);
+            run_pass(PS_FINAL, 1, &r[RT_LDR].rtv, fx.w, fx.h, 6, f6);
             ID3D10ShaderResourceView *q3[3] = { r[RT_LDR].srv, depth, r[RT_HIST0 + prev].srv };
             ID3D10RenderTargetView *o2[2] = { fx.bbRTV, r[RT_HIST0 + cur].rtv };
             run_pass(PS_AA, 2, o2, fx.w, fx.h, 3, q3);
-        } else run_pass(PS_FINAL, 1, &fx.bbRTV, fx.w, fx.h, 5, f5);
+        } else run_pass(PS_FINAL, 1, &fx.bbRTV, fx.w, fx.h, 6, f6);
     }
     ID3D10ShaderResourceView *nul[10] = {0}; ID3D10Device_PSSetShaderResources(fx.dev, 0, 10, nul);
     gq_end();
@@ -2446,7 +2478,7 @@ static void perf_line(void)
     if (!start.QuadPart) { start = prev = now; return; }
     double ft = qpc_ms(prev, now), t = qpc_ms(start, now); prev = now; n++; if (ft > worst) worst = ft; if (ft > 25.0) slow++;
     if (t < 10000.0) return;
-    static const char *nm[PS_COUNT] = { "prepare", "gi", "refl", "temporal", "store", "den1", "den2", "den3", "composite", "tint", "glare", "adapt", "final", "shafts", "aa", "depth" };
+    static const char *nm[PS_COUNT] = { "prepare", "gi", "refl", "temporal", "store", "den1", "den2", "den3", "composite", "tint", "glare", "adapt", "final", "shafts", "aa", "light", "lens", "depth" };
     char ps[400]; int o = 0; ps[0] = 0;
     for (int i = 0; i < PS_COUNT && g_passN; i++) { double m = g_passMs[i] / g_passN; if (m >= 0.02 && o < 360) o += snprintf(ps + o, sizeof ps - o, " %s %.2f", nm[i], m); }
     logf_("performance: %.1f fps (worst frame %.0f ms, %u over 25 ms); per frame: JC2FX cpu %.2f ms, JC2Mod %.2f ms, pacing wait %.2f ms, present %.2f ms, JC2FX gpu %.2f ms [%s ]; "
@@ -2709,7 +2741,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.48 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.49 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

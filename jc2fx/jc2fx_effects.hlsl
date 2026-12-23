@@ -21,6 +21,8 @@ cbuffer P : register(b0)
     float4 g_fox;                 // camera stage: x = LUT strength, y = sensor noise, z = lateral chromatic aberration, w = LUT size
     float4 g_fx4;                 // v4.22: x = emissive GI strength, y = specular occlusion strength; v4.32: z = GTAO on; v4.36: w = far shadows
     float4 g_lt;                  // v4.43: x = camera reprojection valid, y = game light count, z = game light strength / GI strength, w = light shadow rays on
+    float4 g_look;                // x = skylight in the shade, y = sunlit air (volumetric light), z = vibrance, w = sun height (sine of the elevation)
+    float4 g_film;                // x = light through leaves, y = film response, z = colour of the bounce light, w unused
     float4 g_lpos[32];            // v4.43: the game's own lights (JC2Mod): view-space position, w = radius (m)
     float4 g_lcol[32];            //        linear colour
 };
@@ -113,6 +115,7 @@ float ViewZFromDepth(float d)
 {
     return min(RawViewZ(d), g_cam.w);
 }
+float SkyDepth() { return g_cam.z / 25000.0; }                // raw depth of 25 km: at or below it the pixel is sky
 bool IsSky(float z) { return z >= g_cam.w * 0.999; }
 float3 ViewToWorld(float3 v) { return float3(g_ax0.w, g_ax1.w, g_ax2.w) + v.x * g_ax0.xyz + v.y * g_ax1.xyz + v.z * g_ax2.xyz; }
 float3 ViewDirToWorld(float3 v) { return v.x * g_ax0.xyz + v.y * g_ax1.xyz + v.z * g_ax2.xyz; }
@@ -156,6 +159,17 @@ float3 MultiBounceAO(float ao, float3 albedo)
 }
 float4 DBG(float3 c) { return float4(InvToneMap(ToLinear(saturate(c))), 1); }   // debug views survive the final tone map unchanged
 float EffectFade(float z) { return 1.0 - smoothstep(0.12 * g_cam.w, 0.2 * g_cam.w, z); }
+
+// ---------------------------------------------------------------- checkerboard tracing
+// GI, AO and reflections are traced for half of the half-res pixels in each frame, in a checkerboard that flips every frame.
+// The raw targets are therefore half as wide. The temporal pass fills the other half from its history and its neighbours.
+uint FrameBit() { return uint(g_fx.x) & 1u; }
+float2 CheckerPixel(float2 vpos)                             // raw target pixel -> pixel centre in the half-res image
+{
+    uint2 v = uint2(vpos);
+    return float2(float(v.x * 2u + ((v.y + FrameBit()) & 1u)) + 0.5, vpos.y);
+}
+bool CheckerTraced(int2 p) { return ((uint(p.x + p.y) + FrameBit()) & 1u) == 0u; }
 
 struct MRT2 { float4 t0 : SV_Target0; float4 t1 : SV_Target1; };
 struct MRT3 { float4 t0 : SV_Target0; float4 t1 : SV_Target1; float4 t2 : SV_Target2; };
@@ -321,6 +335,7 @@ float3 GameLights(float3 p, float3 n, float3 origin, float2 vpos)
 // ---------------------------------------------------------------- 2. GI + AO trace: t0 = ND, t1 = radiance (mips)
 void PS_TraceGI_body(float4 vpos, float2 uv, out float4 oGI, out float4 oBent)
 {
+    vpos.xy = CheckerPixel(vpos.xy); uv = vpos.xy * g_half.zw;
     float4 nd = t0.SampleLevel(sPoint, uv, 0);
     if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) { oGI = float4(0, 0, 0, 1); oBent = float4(nd.xyz, 1); return; }
     float3 n = nd.xyz, p = UVToView(uv, nd.w), origin = p + n * (0.03 + nd.w * 0.002);
@@ -344,7 +359,7 @@ void PS_TraceGI_body(float4 vpos, float2 uv, out float4 oGI, out float4 oBent)
     float3 bent = n;
     if (g_fx4.z > 0.5) vis = GTAO(uv, p, n, Rand3(vpos.xy, 9u).xy, bent);   // v4.32: exact cosine-weighted AO + bent normal
     gi /= float(nr);
-    gi = lerp(Luma(gi).xxx, gi, 0.45);                  // screen-space bounce is view dependent: keep its colour subtle (was in the composite)
+    gi = lerp(Luma(gi).xxx, gi, g_film.z);                  // screen-space bounce is view dependent: keep its colour subtle (was in the composite)
     gi += GameLights(p, n, origin, vpos.xy) * g_lt.z;   // v4.43: the game's lights at full colour
     oGI = float4(gi, vis);
     oBent = float4(bent, 1);
@@ -353,8 +368,9 @@ void PS_TraceGI_body(float4 vpos, float2 uv, out float4 oGI, out float4 oBent)
 // ---------------------------------------------------------------- 3. reflections: t0 = ND, t1 = radiance
 float4 PS_TraceRefl(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
+    vpos.xy = CheckerPixel(vpos.xy); uv = vpos.xy * g_half.zw;
     float4 nd = t0.SampleLevel(sPoint, uv, 0);
-    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0) return 0;
+    if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0 || nd.w > 400.0) return 0;
     float3 p = UVToView(uv, nd.w), v = normalize(p), r3 = Rand3(vpos.xy, 7u);
     float3 dir = reflect(v, GGXNormal(nd.xyz, r3.xy, 0.25));
     if (dot(dir, nd.xyz) <= 0.0) dir = reflect(v, nd.xyz);
@@ -371,18 +387,28 @@ float4 PS_TraceRefl(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
 //                                                                     t8 = bent raw, t9 = hist bent (v4.32)
 void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, out float4 oMeta, out float4 oBent)
 {
-    float4 cur = t0.SampleLevel(sPoint, uv, 0), curR = t1.SampleLevel(sPoint, uv, 0), curB = t8.SampleLevel(sPoint, uv, 0);
-    float z = t2.SampleLevel(sPoint, uv, 0).w;
-    oBent = curB;
-    if (IsSky(z) || EffectFade(z) <= 0.0) { oGI = cur; oRefl = curR; oMeta = float4(z, 0, 1, 0); return; }
-    float4 m1 = 0, m2 = 0, r1 = 0, r2 = 0;
-    [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++)
+    float4 nd = t2.SampleLevel(sPoint, uv, 0); float z = nd.w;
+    int2 pix = int2(vpos.xy), top = int2(g_half.xy) - 1;
+    bool traced = CheckerTraced(pix);
+    float4 cur = 0, curR = 0, curB = 0, m1 = 0, m2 = 0, r1 = 0, r2 = 0; float wsum = 0;
+    // Traced pixels use themselves and the four diagonals, the others use their four direct neighbours. All of these were
+    // traced in this frame. A neighbour counts less the further its depth is from this pixel's.
+    [unroll] for (int i = 0; i < 5; i++)
     {
-        float2 o = float2(x, y) * g_half.zw;
-        float4 s = t0.SampleLevel(sPoint, uv + o, 0), sr = t1.SampleLevel(sPoint, uv + o, 0);
-        m1 += s; m2 += s * s; r1 += sr; r2 += sr * sr;
+        int2 o = i == 4 ? int2(0, 0) : traced ? int2(i < 2 ? -1 : 1, (i & 1) ? 1 : -1) : int2(i == 0 ? -1 : i == 1 ? 1 : 0, i == 2 ? -1 : i == 3 ? 1 : 0);
+        if (i == 4 && !traced) continue;
+        int2 q = pix + o; q = int2(q.x < 0 || q.x > top.x ? pix.x - o.x : q.x, q.y < 0 || q.y > top.y ? pix.y - o.y : q.y);
+        int3 raw = int3(q.x >> 1, q.y, 0);
+        float4 a = t0.Load(raw), b = t1.Load(raw);
+        m1 += a; m2 += a * a; r1 += b; r2 += b * b;
+        float w = traced ? (i == 4 ? 1.0 : 0.0) : exp(-abs(t2.Load(int3(q, 0)).w - z) / (z * 0.05 + 1e-3)) + 1e-4;
+        cur += a * w; curR += b * w; curB += t8.Load(raw) * w; wsum += w;
     }
-    m1 /= 9.0; m2 /= 9.0; r1 /= 9.0; r2 /= 9.0;
+    cur /= wsum; curR /= wsum; curB /= wsum;
+    oBent = curB;
+    if (IsSky(z) || EffectFade(z) <= 0.0) { oGI = float4(0, 0, 0, 1); oRefl = 0; oMeta = float4(z, 0, 1, 0); return; }
+    float cnt = traced ? 5.0 : 4.0;
+    m1 /= cnt; m2 /= cnt; r1 /= cnt; r2 /= cnt;
     float4 sg = sqrt(max(m2 - m1 * m1, 0.0)), sgr = sqrt(max(r2 - r1 * r1, 0.0));
     float l = Luma(TM(t6.SampleLevel(sPoint, uv, 0).rgb));
     // v4.43: reproject - find where this surface was on screen last frame with the real camera (engine link), so the
@@ -399,17 +425,12 @@ void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, 
     float conf = inside ? exp(-abs(expZ - prev.x) / max(expZ, 1e-3) * 30.0) * exp(-abs(l - prev.y) * 4.0) : 0.0;
     float len = clamp(prev.z * conf + 1.0, 1.0, g_fx2.z);
     if (g_fx.x < 2.0) len = 1.0;
-    float a = 1.0 / len;
+    float a = len > 1.5 ? (traced ? 1.0 : 0.5) / len : 1.0;      // a filled-in sample is worth half a traced one
     oGI = lerp(clamp(t3.SampleLevel(sLinear, puv, 0), m1 - sg * 2.5, m1 + sg * 2.5), cur, a);
     oRefl = lerp(clamp(t4.SampleLevel(sLinear, puv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
     oMeta = float4(z, l, len, 0);
     float4 hb = t9.SampleLevel(sLinear, puv, 0);
     oBent = dot(hb.xyz, hb.xyz) > 0.25 ? float4(lerp(hb.xyz, curB.xyz, a), 1) : curB;   // no history yet: take this frame
-}
-
-void PS_Store_body(float4 vpos, float2 uv, out float4 o0, out float4 o1, out float4 o2, out float4 o3)
-{
-    o0 = t0.SampleLevel(sPoint, uv, 0); o1 = t1.SampleLevel(sPoint, uv, 0); o2 = t2.SampleLevel(sPoint, uv, 0); o3 = t3.SampleLevel(sPoint, uv, 0);
 }
 
 // ---------------------------------------------------------------- 5. a-trous denoise: t0 = src, t1 = ND, t2 = meta
@@ -430,8 +451,7 @@ float4 ATrous(float2 uv, float stepSize)
     return wsum > 1e-5 ? sum / wsum : center;
 }
 float4 PS_Den1(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 1.0); }
-float4 PS_Den2(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 2.0); }
-float4 PS_Den3(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 4.0); }
+float4 PS_Den2(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return ATrous(uv, 3.0); }
 
 // Overlap of two spherical caps, in units of 2 pi steradians (Oat & Sander 2007, "Ambient Aperture Lighting"; the
 // smooth approximation of the partial case). Used for cone-based specular occlusion (Jimenez et al. 2016).
@@ -445,7 +465,23 @@ float CapOverlap(float cosR1, float cosR2, float cosD)
     return full * smoothstep(0.0, 1.0, 1.0 - saturate((d - delta) / max(r1 + r2 - delta, 1e-4)));
 }
 
-// ---------------------------------------------------------------- 6. composite (full res): t0 = scene, t1 = GI (denoised), t2 = refl, t3 = ND, t4 = depth, t5 = bent normal (v4.32)
+// ---------------------------------------------------------------- 5b. local light level (1/8 res, mips): t0 = ND, t1 = radiance
+// r: log luminance of the ground pixels, g: share of ground pixels. The sky is left out, so a bright sky behind a tree does not
+// count as light on the tree. Divide r by g after filtering.
+float4 PS_Light(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float2 s = 0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        float2 q = uv + (float2(i & 1, i >> 1) * 2.0 - 1.0) * g_half.zw;
+        float ground = IsSky(t0.SampleLevel(sPoint, q, 0).w) ? 0.0 : 1.0;
+        s += float2(log(max(Luma(t1.SampleLevel(sLinear, q, 1.0).rgb), 2e-3)), 1.0) * ground;
+    }
+    return float4(s * 0.25, 0, 1);
+}
+
+// ---------------------------------------------------------------- 6. composite (full res): t0 = scene, t1 = GI (denoised), t2 = refl, t3 = ND, t4 = depth, t5 = bent normal,
+//                                                                  t6 = last frame's adaptation, t8 = local light level
 float4 Upsample(Texture2D src, float2 uv, float z)
 {
     float2 pos = uv * g_half.xy - 0.5, base = floor(pos), f = pos - base;
@@ -461,6 +497,36 @@ float4 Upsample(Texture2D src, float2 uv, float z)
     return sum / max(wsum, 1e-6);
 }
 
+// Skylight in the shade. JC2 lights shaded surfaces with one flat, very weak ambient colour, so everything out of the sun is
+// nearly black under a bright sky. Outdoors, a shaded surface that sees the whole sky reflects about a fifth of the sky's own
+// brightness. Shade darker than that is raised toward it, by the light level around the pixel as much as by the pixel itself,
+// so texture contrast stays. The added light has the sky's colour and is held back where the ambient occlusion says little sky
+// is visible. Surfaces in the sun are already brighter than the reference and are left alone.
+// A deep blue sky has little luminance but still lights the ground well, so its strongest channel counts too. By day the sky is
+// never taken as darker than 0.75, because the part of it that is on screen can be its darkest.
+float SunnyShade(float3 sky) { return 0.3 * clamp(max(Luma(sky), 0.8 * max(sky.r, max(sky.g, sky.b))), 0.75 * smoothstep(0.0, 0.25, g_look.w), 1.0); }
+float3 Skylight(float3 hdr, float2 uv, float ao, float3 sky, float strength)
+{
+    float2 s = t8.SampleLevel(sLinear, uv, 1.0).rg + t8.SampleLevel(sLinear, uv, 3.0).rg;
+    float own = log(max(Luma(hdr), 2e-3)), around = s.g > 1e-3 ? s.r / s.g : own;
+    float base = lerp(around, own, 0.45);
+    float gain = clamp(exp((log(max(SunnyShade(sky), 1e-4)) - base) * 0.65 * strength), 1.0, 1.0 + 4.0 * strength);
+    float3 tint = lerp(1.0, sky / max(Luma(sky), 1e-4), 0.35);
+    return hdr * (1.0 + (gain - 1.0) * lerp(0.45, 1.0, ao) * tint);
+}
+
+// Sunlight through leaves. A leaf with the sun behind it is brighter than one lit from the front, and yellower, because light
+// that passed through it lost its blue and red. JC2 has no such light. Leaves are recognised by their colour: clearly green, and
+// neither dark nor grey. The glow is strongest when looking toward the sun.
+float3 LeafGlow(float3 hdr, float3 dirV, float sunlit, float ao)
+{
+    float leaf = smoothstep(1.08, 1.5, hdr.g / max(hdr.r, 1e-4)) * smoothstep(1.2, 1.8, hdr.g / max(hdr.b, 1e-4));
+    leaf = max(leaf, smoothstep(1.02, 1.15, hdr.g / max(hdr.r, 1e-4)) * smoothstep(1.6, 2.6, hdr.g / max(hdr.b, 1e-4)));
+    float toward = saturate(dot(dirV, g_sun.xyz) * 0.6 + 0.4);
+    float3 through = hdr.g * float3(0.85, 1.15, 0.18) * g_sunCol.rgb;
+    return hdr + through * leaf * toward * toward * toward * lerp(0.35, 1.0, sunlit) * ao * g_film.x * 0.5;
+}
+
 float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float2 px = g_screen.zw;
@@ -469,7 +535,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
     float3 n = t0.SampleLevel(sPoint, uv + float2(0, -px.y), 0).rgb, s = t0.SampleLevel(sPoint, uv + float2(0, px.y), 0).rgb;
     float3 e = t0.SampleLevel(sPoint, uv + float2(px.x, 0), 0).rgb, w = t0.SampleLevel(sPoint, uv + float2(-px.x, 0), 0).rgb;
     float mn = min(Luma(c), min(min(Luma(n), Luma(s)), min(Luma(e), Luma(w)))), mx = max(Luma(c), max(max(Luma(n), Luma(s)), max(Luma(e), Luma(w))));
-    float k = -sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4))) * lerp(0.0, 0.2, saturate(g_fx.z));
+    float k = -sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4))) * 0.2 * saturate(g_fx.z) * smoothstep(0.02, 0.2, mn);   // dark texture noise is not sharpened
     c = saturate((c + (n + s + e + w) * k) / (1.0 + 4.0 * k));
 
     float z = ViewZFromDepth(t4.SampleLevel(sPoint, uv, 0).r);
@@ -482,6 +548,9 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         float3 lin = ToLinear(c), hdr = InvToneMap(lin), albedo = EstimateAlbedo(lin);
         float l = Luma(lin);
         float aoS = 1.0;                                      // visibility for specular occlusion (v4.22)
+        float3 sky = t6.SampleLevel(sPoint, float2(1.0 / 6.0, 0.5), 0).rgb;
+        // Share of direct sunlight in the pixel, from its brightness: a pixel the game already shaded has no sun left to take away.
+        float ref = SunnyShade(sky), sunlit = smoothstep(ref * 0.25, ref * 0.8, Luma(hdr));
         if (g_fx2.x > 0.5)
         {
             float4 gi = Upsample(t1, uv, z);
@@ -494,7 +563,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
             hdr = hdr * aoMB + albedo * gi.rgb * g_gi.x * fade * Luma(aoMB);
         }
         // contact shadows: march from the surface toward the real sun through the depth buffer (needs the engine link)
-        if (g_sun.w > 0.5 && g_link.y > 0.0 && z < 80.0)
+        if (g_sun.w > 0.5 && g_link.y > 0.0 && z < 70.0 && sunlit > 0.0)
         {
             float3 nn = t3.SampleLevel(sPoint, uv, 0).xyz;
             float ndl = dot(nn, g_sun.xyz);
@@ -515,7 +584,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                 }
                 if (dbg == 10) return DBG((1.0 - occ).xxx);
                 // only the direct-sun share of the pixel darkens (ambient and bounce stay)
-                hdr *= 1.0 - occ * g_link.y * saturate(ndl * 3.0) * (1.0 - smoothstep(40.0, 80.0, z)) * 0.65;
+                hdr *= 1.0 - occ * g_link.y * sunlit * saturate(ndl * 3.0) * (1.0 - smoothstep(40.0, 70.0, z)) * 0.65;
             }
         }
         // v4.36 far shadows (screen-space, written for JC2FX): JC2's own sun shadows end after a few hundred metres, so
@@ -523,7 +592,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         // through the depth buffer with steps that grow with distance (up to ~400 m long rays); any visible geometry in
         // the way shades the sun's share of the pixel. Only what is on screen can cast these shadows, and they fade in
         // where the game's shadows fade out, so near shadows are untouched.
-        if (g_sun.w > 0.5 && g_fx4.w > 0.0 && z > 60.0 && z < 1500.0)
+        if (g_sun.w > 0.5 && g_fx4.w > 0.0 && z >= 70.0 && z < 1500.0 && sunlit > 0.0)
         {
             float3 nn = t3.SampleLevel(sPoint, uv, 0).xyz;
             float ndl = dot(nn, g_sun.xyz);
@@ -543,17 +612,21 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                     // in front of the ray, but not so far in front that it is a separate object behind which the ray passes
                     if (dz > 0.5 + q.z * 0.004 && dz < 20.0 + q.z * 0.05) { occ = 1.0; break; }
                 }
-                float fadeIn = smoothstep(60.0, 160.0, z) * (1.0 - smoothstep(1000.0, 1500.0, z));
+                float fadeIn = smoothstep(70.0, 160.0, z) * (1.0 - smoothstep(1000.0, 1500.0, z));
                 if (dbg == 13) return DBG((1.0 - occ * fadeIn).xxx);
-                hdr *= 1.0 - occ * fadeIn * g_fx4.w * saturate(ndl * 3.0) * 0.55;
+                hdr *= 1.0 - occ * fadeIn * g_fx4.w * sunlit * saturate(ndl * 3.0) * 0.55;
             }
         }
+        if (g_look.x > 0.0) hdr = Skylight(hdr, uv, aoS, sky, g_look.x);
+        if (g_film.x > 0.0 && g_sun.w > 0.5 && z > 2.0 && z < 600.0) hdr = LeafGlow(hdr, normalize(UVToView(uv, 1.0)), sunlit, aoS);
         if (g_fx2.y > 0.5)
         {
             float4 rf = Upsample(t2, uv, z);
             if (dbg == 5) return DBG(ToGamma(TM(rf.rgb)) * rf.a);
             float3 nn = t3.SampleLevel(sPoint, uv, 0).xyz, v = normalize(UVToView(uv, z));
             float NoV = saturate(dot(-v, nn)), F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
+            float share = F * rf.a * g_fx.y * smoothstep(0.3, 0.85, nn.y) * fade;
+            if (dbg != 12 && share < 0.002) return float4(hdr, 1);    // nothing to reflect here, which is most of the screen
             // glossiness from the surface itself: fine texture detail (grass, gravel, rough concrete) = rough, reflects
             // almost nothing; smooth surfaces (wet asphalt, water, paint, glass) = glossy
             // v4.35: detail is measured at two scales (1.5 and 4 px), and against a brightness floor of 0.2 instead of 0.1:
@@ -593,7 +666,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                 if (dbg == 12) return DBG(so.xxx);
             }
             so = lerp(1.0, so, g_fx4.y);
-            hdr = lerp(hdr, rf.rgb, saturate(F * rf.a * g_fx.y * gloss * so * smoothstep(0.3, 0.85, nn.y) * fade));
+            hdr = lerp(hdr, rf.rgb, saturate(share * gloss * so));
         }
         return float4(hdr, 1);
     }
@@ -621,9 +694,7 @@ float3 Transmittance(float dist)
 // rgb: light that scatters inside the eye (all of it; the PSF weights decide how far), a: log luminance for adaptation
 float4 PS_Prefilter(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float2 o = g_half.zw * 0.25;
-    float3 c = (t0.SampleLevel(sLinear, uv + float2(-o.x, -o.y), 0).rgb + t0.SampleLevel(sLinear, uv + float2(o.x, -o.y), 0).rgb +
-                t0.SampleLevel(sLinear, uv + float2(-o.x, o.y), 0).rgb + t0.SampleLevel(sLinear, uv + float2(o.x, o.y), 0).rgb) * 0.25;
+    float3 c = t0.SampleLevel(sLinear, uv, 0).rgb;            // at half size, one bilinear sample is the average of the 2x2 pixels
     c = min(c, 6.0);
     return float4(c, log(clamp(Luma(c), 1e-3, 4.0)));
 }
@@ -634,13 +705,20 @@ float4 PS_Prefilter(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
 float dt_() { return clamp(g_phys2.x, 0.0, 0.25); }
 float4 SunTrack(float dt, float4 prev)
 {
-    float lmax = 0; float2 best = 0.5;
-    [loop] for (int j = 0; j < 18; j++)
-    [loop] for (int i = 0; i < 32; i++)
+    if (g_sun.w > 0.5)                                    // the engine link gives the sun's exact screen position, so no search is needed
     {
-        float2 suv = float2((i + 0.5) / 32.0, (j + 0.5) / 18.0);
-        bool sky = g_phys2.w < 0.5 || t3.SampleLevel(sPoint, suv, 0).r <= g_cam.z / 25000.0;
-        float l = sky ? Luma(t0.SampleLevel(sLinear, suv, 3.0).rgb) : 0.0;
+        if (g_sun.z <= 0.05) return float4(prev.rg, lerp(prev.b, 0.0, 1.0 - exp(-dt / 0.25)), prev.a);
+        float2 at = ViewToUV(g_sun.xyz * 1000.0);
+        float seen = Luma(t0.SampleLevel(sLinear, at, 2.0).rgb);
+        return float4(at, lerp(prev.b, saturate((seen - 0.8) / 1.5), 1.0 - exp(-dt / 0.25)), lerp(prev.a, seen, 1.0 - exp(-dt / 0.12)));
+    }
+    float lmax = 0; float2 best = 0.5;
+    [loop] for (int j = 0; j < 9; j++)
+    [loop] for (int i = 0; i < 16; i++)
+    {
+        float2 suv = float2((i + 0.5) / 16.0, (j + 0.5) / 9.0);
+        bool sky = g_phys2.w < 0.5 || t3.SampleLevel(sPoint, suv, 0).r <= SkyDepth();
+        float l = sky ? Luma(t0.SampleLevel(sLinear, suv, 4.0).rgb) : 0.0;
         if (l > lmax) { lmax = l; best = suv; }
     }
     float2 c = 0; float w = 0;
@@ -653,14 +731,6 @@ float4 SunTrack(float dt, float4 prev)
         c += suv * k; w += k;
     }
     float2 sun = w > 0 ? c / w : best;
-    if (g_sun.w > 0.5)                                    // engine link: the sun's exact screen position
-    {
-        if (g_sun.z <= 0.05) return float4(prev.rg, lerp(prev.b, 0.0, 1.0 - exp(-dt / 0.25)), prev.a);
-        sun = ViewToUV(g_sun.xyz * 1000.0);
-        float l = Luma(t0.SampleLevel(sLinear, sun, 2.0).rgb);
-        lmax = max(lmax, l);
-        best = sun;
-    }
     float avg = exp(t0.SampleLevel(sPoint, float2(0.5, 0.5), 16.0).a);
     float vis = saturate((lmax / max(avg, 1e-3) - 3.0) / 5.0) * saturate((lmax - 0.8) / 1.5);   // a real sun: far brighter than the scene
     bool first = g_fx.x < 2.0 || !(prev.a == prev.a);
@@ -669,28 +739,46 @@ float4 SunTrack(float dt, float4 prev)
     return float4(jump ? sun : lerp(prev.rg, sun, k), lerp(prev.b, vis, 1.0 - exp(-dt / 0.25)), lerp(prev.a, lmax, k));
 }
 
-// ---------------------------------------------------------------- 7a3. sun shafts (half res): t0 = glare chain, t1 = adaptation, t2 = depth
-// Screen-space volumetric light scattering (Mitchell, GPU Gems 3, ch. 13): march from each pixel toward the sun and
-// accumulate visible bright sky, with exponential decay standing in for the Mie forward-scattering falloff.
+// ---------------------------------------------------------------- 7a3. sunlit air (half res): t0 = glare chain, t1 = adaptation, t2 = depth
+// r: share of the air in front of the pixel that the sun reaches. It is the share of open sky on the way from the pixel to the sun
+// on screen, so leaves, roofs and hills in front of the sun leave dark shafts in the lit air behind them. PS_Final turns it into light.
+static const int AIR_STEPS = 24;
 float4 PS_Shafts(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float4 sun = t1.SampleLevel(sPoint, float2(5.0 / 6.0, 0.5), 0);
-    if (sun.b <= 0.001 || g_fx3.y <= 0.0 || g_phys2.w < 0.5) return 0;   // no depth: cannot tell sky from bright walls
-    float2 d = (sun.rg - uv) / 32.0; float2 p = uv; float decay = 1.0; float3 acc = 0;
-    float jitter = Rand3(vpos.xy, 3u).x;
-    p += d * jitter;
-    [loop] for (int i = 0; i < 32; i++)
+    if (g_phys2.w < 0.5) return 0;                           // no depth: sky and bright walls look the same
+    float2 at = sun.rg; float power = sun.b;
+    if (g_sun.w > 0.5)
     {
-        p += d;
-        if (any(p < 0.0) || any(p > 1.0)) break;
-        bool sky = g_phys2.w < 0.5 || t2.SampleLevel(sPoint, p, 0).r <= g_cam.z / 25000.0;
-        float3 c = t0.SampleLevel(sLinear, p, 1.0).rgb;
-        acc += (sky ? max(c - max(1.2, sun.a * 0.35), 0.0) : 0.0) * decay;
-        decay *= 0.955;
+        if (g_sun.z <= 0.05) return 1;                       // the sun is behind the camera: nothing on screen can block it
+        at = ViewToUV(g_sun.xyz * 1000.0); power = 1.0;
     }
-    float2 a = (uv - sun.rg) * float2(g_cam.y, 1.0);
-    float falloff = 1.0 / (1.0 + dot(a, a) * 6.0);                           // forward-scattering lobe around the sun
-    return float4(acc / 32.0 * sun.b * falloff, 1);
+    if (power <= 0.001) return 0;
+    float2 d = at - uv;
+    float2 room = (float2(d.x > 0.0 ? 1.0 : 0.0, d.y > 0.0 ? 1.0 : 0.0) - uv) / (abs(d) < 1e-5 ? 1e-5 : d);
+    d *= min(min(room.x, room.y), min(1.0, 0.8 / max(length(d), 1e-4))) / float(AIR_STEPS);   // stay on the screen, and near the pixel
+    float2 p = uv + d * IGN(vpos.xy + float(uint(g_fx.x) % 64u) * 5.588238);
+    float open = 0, wsum = 0, w = 1.0;
+    [loop] for (int i = 0; i < AIR_STEPS; i++)
+    {
+        open += (t2.SampleLevel(sPoint, p, 0).r <= SkyDepth() ? w : 0.0); wsum += w;
+        w *= 0.96; p += d;
+    }
+    return float4((smoothstep(0.05, 0.8, open / wsum) * power).xxx, 1);
+}
+
+// ---------------------------------------------------------------- 7a4. glare kernel (quarter res): t0 = glare chain
+// Light scattered inside the eye or lens, with a point-spread falloff of about 1/r^2 at wide angles (Spencer, Shirley, Zimmerman &
+// Greenberg 1995). Mips 1 to 7 cover about 1 to 60 arc-degrees. The result holds nothing finer than mip 1, so quarter size keeps it all.
+float4 PS_Lens(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float3 g = 0; float wsum = 0;
+    [unroll] for (int m = 1; m <= 7; m++)
+    {
+        float w = 1.0 / float(m * m) + 0.12;                 // narrow core and a wide ciliary-corona skirt
+        g += t0.SampleLevel(sLinear, uv, float(m)).rgb * w; wsum += w;
+    }
+    return float4(g / wsum, 1);
 }
 
 // ---------------------------------------------------------------- 7b. adaptation (1x1): t0 = glare chain, t1 = previous state, t2 = HDR scene, t3 = depth
@@ -744,7 +832,7 @@ float4 PS_Adapt(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         [loop] for (int ii = 0; ii < 16; ii++)
         {
             float2 suv = float2((ii + 0.5) / 16.0, (jj + 0.5) / 16.0 * 0.9);
-            if (t3.SampleLevel(sPoint, suv, 0).r <= g_cam.z / 25000.0) { sky += min(t2.SampleLevel(sLinear, suv, 0).rgb, 4.0); n += 1.0; }
+            if (t3.SampleLevel(sPoint, suv, 0).r <= SkyDepth()) { sky += min(t2.SampleLevel(sLinear, suv, 0).rgb, 4.0); n += 1.0; }
         }
     }
     float3 skyNow = n > 2.0 ? sky / n : (first ? float3(0.45, 0.55, 0.7) : prev.rgb);
@@ -752,7 +840,7 @@ float4 PS_Adapt(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     return float4(skyC, a);
 }
 
-// ---------------------------------------------------------------- 7c. final (full res): t0 = HDR scene, t1 = glare chain, t2 = adaptation, t3 = depth
+// ---------------------------------------------------------------- 7c. final (full res): t0 = HDR scene, t1 = glare chain, t2 = adaptation, t3 = depth, t4 = sunlit air, t5 = glare kernel
 float3 ScotopicTint(float3 hdr, float night)
 {
     // Scotopic luminance from linear RGB via CIE XYZ (Larson, Rushmeier & Piatko 1997): V = Y (1.33 (1 + (Y+Z)/X) - 1.68)
@@ -766,7 +854,16 @@ float3 ScotopicTint(float3 hdr, float night)
 // Sky test straight from the raw reversed-infinite depth (anything beyond 25 km is sky), so distant mountains
 // still receive aerial perspective even though the GI passes stop at g_cam.w.
 float RawDepth(float2 uv) { return t3.SampleLevel(sPoint, uv, 0).r; }
-bool RawSky(float d) { return d <= g_cam.z / 25000.0; }
+bool RawSky(float d) { return d <= SkyDepth(); }
+
+// Haze density relative to sea level (200 m on JC2's height axis), averaged along the view ray. Humid air lies low: the density
+// falls to 1/e every 300 m of height, so valleys fill with haze and peaks stay clear.
+float HazeDensity(float3 dirW, float dist)
+{
+    float h0 = max(g_ax1.w - 200.0, 0.0) / 300.0, dh = clamp(dirW.y * dist / 300.0, -h0, 20.0);
+    return exp(-h0) * (abs(dh) > 1e-3 ? (1.0 - exp(-dh)) / dh : 1.0);
+}
+float HG(float cosT, float g) { return (1.0 - g * g) / (12.566 * pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-3), 1.5)); }   // Henyey-Greenstein phase function
 
 float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
@@ -784,48 +881,41 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float4 adapt = t2.SampleLevel(sPoint, float2(1.0 / 6.0, 0.5), 0);
     float3 illum = t2.SampleLevel(sPoint, float2(0.5, 0.5), 0).rgb;
 
-    // 1. aerial perspective (needs depth)
-    if (g_phys2.w > 0.5 && g_phys.y > 0.0)
+    // 1. the air between the camera and the surface (needs depth): haze in the sky's colour, and air lit by the sun
+    if (g_phys2.w > 0.5 && (g_phys.y > 0.0 || g_look.y > 0.0))
     {
-        float d = RawDepth(uv);
-        if (!RawSky(d))
+        float d = RawDepth(uv); bool isSky = RawSky(d);
+        float3 dirV = UVToView(uv, 1.0); float len = length(dirV); dirV /= len;
+        float dist = isSky ? 4000.0 : len * RawViewZ(d);
+        float density = HazeDensity(ViewDirToWorld(dirV), dist);
+        if (g_phys.y > 0.0 && !isSky)
         {
-            float dist = length(UVToView(uv, RawViewZ(d)));
-            float3 T = Transmittance(dist);
+            float3 T = Transmittance(min(dist, 1500.0) * density);   // JC2's own fog covers the far distance
             if (dbg == 7) return float4(T, 1);
-            float3 inscatter = adapt.rgb;
-            if (g_sun.w > 0.5)
-            {   // Henyey-Greenstein phase (g = 0.76, typical of haze aerosols): the air glows toward the sun
-                float cosT = dot(normalize(UVToView(uv, 1.0)), g_sun.xyz), g = 0.76;
-                float hg = (1.0 - g * g) / (12.566 * pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-3), 1.5));
-                inscatter += g_sunCol.rgb * hg * 0.6;
-            }
-            hdr = hdr * T + inscatter * (1.0 - T);
+            hdr = hdr * T + adapt.rgb * 0.9 * (1.0 - T);     // the sky colour is measured, so it follows JC2's time of day and weather
+        }
+        float air = t4.SampleLevel(sLinear, uv, 0).r * 0.5 + (t4.SampleLevel(sLinear, uv + g_half.zw * float2(1.5, 0.5), 0).r + t4.SampleLevel(sLinear, uv - g_half.zw * float2(1.5, 0.5), 0).r) * 0.25;
+        if (dbg == 9) return float4(air.xxx, 1);
+        if (g_look.y > 0.0 && g_sun.w > 0.5)
+        {
+            // Haze scatters sunlight mostly forward. A sharp and a wide lobe together give the glow around the sun and the soft light
+            // far from it. A low sun shines through more humid air, so mornings and evenings glow most.
+            float cosT = dot(dirV, g_sun.xyz);
+            float phase = HG(cosT, 0.76) * 0.35 + HG(cosT, 0.45) * 0.65;
+            float amount = (1.0 - exp(-min(dist, 2500.0) * 0.0022 * density)) * lerp(1.0, 0.45, saturate(g_look.w * 1.6)) * g_look.y;
+            hdr = hdr * (1.0 - amount * air * 0.25) + g_sunCol.rgb * phase * amount * air * (isSky ? 0.12 : 1.0);
         }
     }
 
-    // 1b. sun shafts: light scattered toward the eye by the air between it and the sun
-    if (g_fx3.y > 0.0)
-    {
-        float3 sh = t4.SampleLevel(sLinear, uv, 0).rgb;
-        if (dbg == 9) return float4(ToGamma(TM(sh * 4.0)), 1);
-        hdr += sh * g_fx3.y * 0.3;
-    }
-
-    // 2. veiling glare of the human eye: energy-conserving, point-spread falloff ~ 1/r^2 at wide angles
-    //    (Spencer, Shirley, Zimmerman & Greenberg 1995). Mips 1..7 of the half-res chain cover ~1 to ~60 arc-degrees.
+    // 2. veiling glare of the human eye (PS_Lens), energy conserving
     if (g_phys.z > 0.0)
     {
-        float3 g = 0; float wsum = 0;
-        [unroll] for (int m = 1; m <= 7; m++)
-        {
-            float w = 1.0 / (float)(m * m) + 0.12;          // narrow core + wide ciliary-corona skirt
-            g += t1.SampleLevel(sLinear, uv, (float)m).rgb * w; wsum += w;
-        }
-        g /= wsum;
+        float3 g = t5.SampleLevel(sLinear, uv, 0).rgb;
         if (dbg == 6) return float4(ToGamma(TM(g)), 1);
-        float k = 0.04 * g_phys.z;                           // ~4 % of light scatters in a healthy eye
+        float k = 0.04 * g_phys.z;                           // about 4 % of the light scatters in a healthy eye
         hdr = hdr * (1.0 - k) + g * k;
+        // Halation: bright light that passes through film reflects off its back and exposes it again, mostly in the red layer.
+        hdr += max(g - 0.7, 0.0) * float3(1.0, 0.42, 0.16) * g_film.y * 0.05;
     }
 
     // 3. eye adaptation: the log-average (geometric mean) luminance is steered toward a middle-grey key
@@ -880,6 +970,18 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     float cosT = rsqrt(1.0 + dot(n, n));
     hdr *= lerp(1.0, cosT * cosT * cosT * cosT, g_fx.w);
 
+    if (g_look.z > 0.0)
+    {   // vibrance: weak colours gain more than strong ones, so foliage and water get richer and nothing clips
+        float mx = max(hdr.r, max(hdr.g, hdr.b)), mn = min(hdr.r, min(hdr.g, hdr.b));
+        hdr = max(lerp(Luma(hdr).xxx, hdr, 1.0 + g_look.z * (1.0 - (mx - mn) / max(mx, 1e-4))), 0.0);
+    }
+    if (g_film.y > 0.0)
+    {   // film response: slightly cool shadows, slightly warm highlights, and very bright colours that lose saturation softly
+        float L = Luma(hdr), t = L / (L + 0.18);
+        float3 tint = lerp(float3(0.96, 1.0, 1.06), float3(1.045, 1.0, 0.94), t);
+        hdr *= lerp(1.0, tint / Luma(tint), g_film.y);
+        hdr = lerp(hdr, L.xxx, smoothstep(1.0, 4.0, L) * 0.35 * g_film.y);
+    }
     float3 outc = ToGamma(ToneMap(hdr));
     // 6. colour grading: a film/camera look table (3D LUT from JC2FX_LUT.cube) on the display image
     if (g_fox.x > 0.0 && g_fox.w >= 2.0)
@@ -900,17 +1002,52 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 // ---------------------------------------------------------------- 8. anti-aliasing (full res): t0 = final image (alpha = luma), t1 = depth
 // Edge-directed AA written for JC2FX: find the local edge from luma (and depth) contrast, then blend along the edge
 // direction with a sub-pixel amount. Replaces the in-game MSAA that has to stay off for the depth effects.
-float3 EdgeAA(float2 uv);
 void PS_AA_body(float4 vpos, float2 uv, out float4 oColor, out float4 oHist)
 {
-    float3 cur = EdgeAA(uv);
-    // temporal stabilisation: reproject last frame with the real camera (engine link), clamp to this frame's neighbourhood
+    float2 px = g_screen.zw;
+    float4 q[9];                                             // the 3x3 pixels, row by row
+    float3 mn = 1.0, mx = 0.0;
+    [unroll] for (int i = 0; i < 9; i++)
+    {
+        q[i] = t0.SampleLevel(sPoint, uv + float2(i % 3 - 1, i / 3 - 1) * px, 0);
+        mn = min(mn, q[i].rgb); mx = max(mx, q[i].rgb);
+    }
+    float3 cur = q[4].rgb;
+    float c = q[4].a, n = q[1].a, s = q[7].a, w = q[3].a, e = q[5].a, nw = q[0].a, ne = q[2].a, sw = q[6].a, se = q[8].a;
+    float lmin = min(c, min(min(n, s), min(e, w))), lmax = max(c, max(max(n, s), max(e, w))), range = lmax - lmin;
+    float dedge = 0, d = 0; bool dots = false;
+    if (g_phys2.w > 0.5)
+    {
+        d = t1.SampleLevel(sPoint, uv, 0).r;
+        float z = ViewZFromDepth(d);
+        float4 zn = float4(ViewZFromDepth(t1.SampleLevel(sPoint, uv + float2(px.x, 0), 0).r), ViewZFromDepth(t1.SampleLevel(sPoint, uv + float2(0, px.y), 0).r),
+                           ViewZFromDepth(t1.SampleLevel(sPoint, uv - float2(px.x, 0), 0).r), ViewZFromDepth(t1.SampleLevel(sPoint, uv - float2(0, px.y), 0).r));
+        float4 dz = abs(zn - z);
+        dedge = saturate(max(dz.x, dz.y) / (z * 0.05 + 0.05));
+        // JC2 fades models in and out with a pattern of dots. A pixel whose depth differs from all four neighbours is such a dot, or
+        // a hole between dots, and is averaged with them. The fade then looks like real transparency.
+        dots = all(dz > z * 0.08 + 0.05);
+    }
+    if (dots) cur = cur * 0.4 + (q[1].rgb + q[3].rgb + q[5].rgb + q[7].rgb) * 0.15;
+    else if (range >= max(0.04, lmax * 0.12) || dedge >= 0.5)
+    {
+        float gx = abs(nw + 2.0 * w + sw - ne - 2.0 * e - se), gy = abs(nw + 2.0 * n + ne - sw - 2.0 * s - se);
+        bool horiz = gy >= gx;                               // the edge runs horizontally, so blend vertically
+        float2 stepv = horiz ? float2(0, px.y) : float2(px.x, 0);
+        float2 side = abs((horiz ? n : w) - c) >= abs((horiz ? s : e) - c) ? -stepv : stepv;
+        float avg = (n + s + e + w + nw + ne + sw + se) * 0.125;
+        float blend = smoothstep(0.0, 1.0, saturate(abs(avg - c) / max(range, 1e-4))); blend = blend * blend * 0.75;
+        // average along the edge to soften long staircase steps
+        float2 along = horiz ? float2(px.x, 0) : float2(0, px.y);
+        float3 acc = 0;
+        [unroll] for (int k = -3; k <= 3; k++) acc += t0.SampleLevel(sLinear, uv + along * k + side * 0.5, 0).rgb;
+        cur = lerp(cur, acc / 7.0, saturate(max(blend, 0.5 * dedge)) * g_fx3.x);
+    }
+    // temporal stabilisation: fetch last frame's pixel through the real camera and keep it within this frame's neighbourhood
     if (g_link.x > 0.5)
     {
-        float2 px = g_screen.zw;
-        float d = t1.SampleLevel(sPoint, uv, 0).r;
         float4 clip;
-        if (d <= g_cam.z / 25000.0)
+        if (d <= SkyDepth())
         {
             float3 wd = ViewDirToWorld(normalize(UVToView(uv, 1.0)));
             clip = wd.x * g_pvp0 + wd.y * g_pvp1 + wd.z * g_pvp2;        // sky: direction only
@@ -923,52 +1060,12 @@ void PS_AA_body(float4 vpos, float2 uv, out float4 oColor, out float4 oHist)
         float2 puv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
         if (clip.w > 0.0 && all(puv > 0.0) && all(puv < 1.0))
         {
-            float3 mn = cur, mx = cur;
-            [unroll] for (int j = -1; j <= 1; j++) [unroll] for (int i = -1; i <= 1; i++)
-            {
-                float3 c = t0.SampleLevel(sPoint, uv + float2(i, j) * px, 0).rgb;
-                mn = min(mn, c); mx = max(mx, c);
-            }
             float3 hist = clamp(t2.SampleLevel(sLinear, puv, 0).rgb, mn, mx);
             float motion = length((puv - uv) * g_screen.xy);
             cur = lerp(cur, hist, lerp(0.85, 0.6, saturate(motion / 12.0)));
         }
     }
     oColor = float4(cur, 1); oHist = float4(cur, 1);
-}
-float3 EdgeAA(float2 uv)
-{
-    float2 px = g_screen.zw;
-    float4 c = t0.SampleLevel(sPoint, uv, 0);
-    float n = t0.SampleLevel(sPoint, uv + float2(0, -px.y), 0).a, s = t0.SampleLevel(sPoint, uv + float2(0, px.y), 0).a;
-    float e = t0.SampleLevel(sPoint, uv + float2(px.x, 0), 0).a, w = t0.SampleLevel(sPoint, uv + float2(-px.x, 0), 0).a;
-    float nw = t0.SampleLevel(sPoint, uv + float2(-px.x, -px.y), 0).a, ne = t0.SampleLevel(sPoint, uv + float2(px.x, -px.y), 0).a;
-    float sw = t0.SampleLevel(sPoint, uv + float2(-px.x, px.y), 0).a, se = t0.SampleLevel(sPoint, uv + float2(px.x, px.y), 0).a;
-    float lmin = min(c.a, min(min(n, s), min(e, w))), lmax = max(c.a, max(max(n, s), max(e, w)));
-    float range = lmax - lmin;
-    float dedge = 0;
-    if (g_phys2.w > 0.5)
-    {
-        float z = ViewZFromDepth(t1.SampleLevel(sPoint, uv, 0).r);
-        float zx = ViewZFromDepth(t1.SampleLevel(sPoint, uv + float2(px.x, 0), 0).r), zy = ViewZFromDepth(t1.SampleLevel(sPoint, uv + float2(0, px.y), 0).r);
-        dedge = saturate(max(abs(zx - z), abs(zy - z)) / (z * 0.05 + 0.05));
-    }
-    if (range < max(0.04, lmax * 0.12) && dedge < 0.5) return c.rgb;
-    float gx = abs(nw + 2.0 * w + sw - ne - 2.0 * e - se), gy = abs(nw + 2.0 * n + ne - sw - 2.0 * s - se);
-    bool horiz = gy >= gx;                                            // edge runs horizontally -> blend vertically
-    float2 stepv = horiz ? float2(0, px.y) : float2(px.x, 0);
-    float l1 = horiz ? n : w, l2 = horiz ? s : e;
-    float2 side = abs(l1 - c.a) >= abs(l2 - c.a) ? -stepv : stepv;
-    float avg = (n + s + e + w) * 0.25 * 0.5 + (nw + ne + sw + se) * 0.25 * 0.5;
-    float sub = saturate(abs(avg - c.a) / max(range, 1e-4));
-    float blend = smoothstep(0.0, 1.0, sub); blend = blend * blend * 0.75;
-    // search along the edge to soften long staircase steps
-    float2 along = horiz ? float2(px.x, 0) : float2(0, px.y);
-    float3 acc = 0;
-    [unroll] for (int k = -3; k <= 3; k++) acc += t0.SampleLevel(sLinear, uv + along * k + side * 0.5, 0).rgb;
-    float3 alongc = acc / 7.0;
-    float amt = saturate(max(blend, 0.5 * dedge)) * g_fx3.x;
-    return lerp(c.rgb, alongc, amt);
 }
 
 // mode 1 proof tint
@@ -977,6 +1074,5 @@ float4 PS_Tint(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target { r
 // multi-target entry points (struct outputs: identical in D3D10, and portable)
 MRT2 PS_Prepare(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT2 o; PS_Prepare_body(vpos, uv, o.t0, o.t1); return o; }
 MRT4 PS_Temporal(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT4 o; PS_Temporal_body(vpos, uv, o.t0, o.t1, o.t2, o.t3); return o; }
-MRT4 PS_Store(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT4 o; PS_Store_body(vpos, uv, o.t0, o.t1, o.t2, o.t3); return o; }
 MRT2 PS_TraceGI(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT2 o; PS_TraceGI_body(vpos, uv, o.t0, o.t1); return o; }
 MRT2 PS_AA(float4 vpos : SV_Position, float2 uv : TEXCOORD0) { MRT2 o; PS_AA_body(vpos, uv, o.t0, o.t1); return o; }
