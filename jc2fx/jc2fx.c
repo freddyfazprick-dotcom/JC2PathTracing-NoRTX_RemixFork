@@ -44,7 +44,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int policeHud, borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, sunLat, sunDecl; int gtao, captureKeep, timeSun;
+    int policeHud, borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, world, sunLat, sunDecl; int gtao, captureKeep, timeSun;
     float gameLights, frameCap; int lightShadows, hdBudget;   /* v4.43 */
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
@@ -110,6 +110,7 @@ static void load_config(void)
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
     cfg.contact = ini_float(ini, "ContactShadows", "0.6");
     cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 2, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
+    cfg.world = ini_float(ini, "WorldTrace", "1.0");
     cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
     cfg.targetFps = ini_float(ini, "TargetFPS", "50");
     cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
@@ -551,11 +552,22 @@ static HRESULT STDMETHODCALLTYPE h_CreateVS(ID3D10Device *dev, const void *code,
     return hr;
 }
 #define o_PSSet ((PFN_PSSet)g_o[S_PSSET])
-enum { PSK_POM = 1, PSK_BUMP = 2, PSK_GGX = 4 };
+enum { PSK_POM = 1, PSK_BUMP = 2, PSK_GGX = 4, PSK_CUT = 8 };      /* CUT: throws pixels away (alpha test) */
 static struct { void *volatile ps; volatile int kind; } g_psk[4096];
 static volatile LONG g_psCreated, g_psPom, g_psBump, g_psGgx;
 static volatile int t_curKind;   /* the bound pixel shader is device state, shared by all threads */
 static volatile LONG g_pomDraws, g_bumpDraws, g_ggxDraws, g_fmtBC1, g_fmtBC3, g_fmtOther, g_fmtNone, g_probe;
+/* Does this shader (DXBC) throw pixels away? Walks the instructions, because the number alone can also be data. */
+static BOOL dx_discards(const void *code, SIZE_T len)
+{
+    const uint32_t *w = (const uint32_t *)code; SIZE_T n = len / 4; if (n < 9 || w[0] != 0x43425844u) return FALSE;
+    for (uint32_t c = 0; c < w[7] && 8 + c < n; c++) {
+        SIZE_T o = w[8 + c] / 4; if (o + 4 > n || (w[o] != 0x52444853u && w[o] != 0x58454853u)) continue;       /* SHDR, SHEX */
+        SIZE_T end = o + 2 + w[o + 3], i = o + 4; if (end > n) end = n;
+        while (i < end) { uint32_t op = w[i] & 0x7ff, size = op == 53 ? (i + 1 < end ? w[i + 1] : 0) : (w[i] >> 24) & 0x7f; if (op == 13) return TRUE; if (!size) break; i += size; }
+    }
+    return FALSE;
+}
 static int ps_kind_of(const void *code, SIZE_T len)
 {
     const uint32_t *w = (const uint32_t *)code; SIZE_T n = len / 4;
@@ -565,7 +577,7 @@ static int ps_kind_of(const void *code, SIZE_T len)
         if (v == 0xbccccccdu || v == 0xbd4ccccdu) pom = 1; else if (v == 0xbd088889u || v == 0xbca3d70au || v == 0xbcb60b61u) fade = 1;   /* v10 2.5 cm / 30 m, v13 5 cm / 50 m, v14 45 m */ else if (v == 0x3ac49ba6u) bump = 1; else if (v == 0xc1147ae1u) ggx = 1;
         else if (v == 0x3e2aaaabu) g14a = 1; else if (v == 0x38d1b717u) g14b = 1;                       /* v14 GGX: 1/6 and 1e-4 */
     }
-    return (pom && fade ? PSK_POM : 0) | (bump && fade ? PSK_BUMP : 0) | (ggx || (g14a && g14b) ? PSK_GGX : 0);
+    return (dx_discards(code, len) ? PSK_CUT : 0) | (pom && fade ? PSK_POM : 0) | (bump && fade ? PSK_BUMP : 0) | (ggx || (g14a && g14b) ? PSK_GGX : 0);
 }
 static void psk_insert(void *ps, int kind)
 {
@@ -596,7 +608,7 @@ static HRESULT STDMETHODCALLTYPE h_CreatePS(ID3D10Device *dev, const void *code,
     if (SUCCEEDED(hr) && out && *out && code && !g_inFx) {
         InterlockedIncrement(&g_psCreated);
         int k = ps_kind_of(code, len);
-        if (k) {
+        if (k || psk_find(*out)) {                                       /* 0 replaces what an earlier shader at this address was */
             psk_insert(*out, k);
             if (k & PSK_POM) InterlockedIncrement(&g_psPom);
             if (k & PSK_BUMP) InterlockedIncrement(&g_psBump);
@@ -630,19 +642,58 @@ static void shader_probe(ID3D10Device *dev)
     else InterlockedIncrement(&g_fmtOther);
 }
 
+static VSCode *vsc_find(ID3D10VertexShader *vs)
+{
+    VSCode *vc = NULL; LOCK(); for (int i = 0; i < g_nvsc; i++) if (g_vsc[i].vs == vs) { vc = &g_vsc[i]; break; } UNLOCK(); return vc;
+}
+static ID3D10DepthStencilState *g_dsOff;
+/* Runs a draw of the game once more, with its vertex shader feeding stream output instead of pixels: the clip-space position
+   of every corner lands in `to` from byte `at` on. Drawn as points, which writes one corner per index in index order. */
+static BOOL so_replay(ID3D10Device *dev, VSCode *vc, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig, ID3D10Buffer *to, UINT at)
+{
+    if (!g_dsOff) { D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd); if (FAILED(ID3D10Device_CreateDepthStencilState(dev, &dd, &g_dsOff))) { g_dsOff = NULL; return FALSE; } }
+    if (!vc->so) {
+        D3D10_SO_DECLARATION_ENTRY decl = { "SV_POSITION", 0, 0, 4, 0 };
+        if (FAILED(ID3D10Device_CreateGeometryShaderWithStreamOutput(dev, vc->code, vc->len, &decl, 1, 16, &vc->so))) { vc->so = NULL; return FALSE; }
+    }
+    D3D10_PRIMITIVE_TOPOLOGY tp; ID3D10Device_IAGetPrimitiveTopology(dev, &tp);
+    ID3D10PixelShader *ps = NULL; ID3D10Device_PSGetShader(dev, &ps);
+    ID3D10DepthStencilState *dss = NULL; UINT sref = 0; ID3D10Device_OMGetDepthStencilState(dev, &dss, &sref);
+    ID3D10Device_SOSetTargets(dev, 1, &to, &at);
+    ID3D10Device_GSSetShader(dev, vc->so);
+    o_PSSet(dev, NULL);
+    ID3D10Device_OMSetDepthStencilState(dev, g_dsOff, 0);
+    ID3D10Device_IASetPrimitiveTopology(dev, D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
+    switch (kind) {
+        case 0: ((PFN_DrawIndexed)orig)(dev, a, c, d); break;
+        case 1: ((PFN_Draw)orig)(dev, a, c); break;
+        case 2: ((PFN_DrawIdxInst)orig)(dev, a, b, c, d, e); break;
+        default: ((PFN_DrawInst)orig)(dev, a, b, c, e); break;
+    }
+    ID3D10Device_IASetPrimitiveTopology(dev, tp);
+    ID3D10Buffer *none = NULL; UINT z = 0; ID3D10Device_SOSetTargets(dev, 1, &none, &z);
+    ID3D10Device_GSSetShader(dev, NULL);
+    o_PSSet(dev, ps); if (ps) ID3D10PixelShader_Release(ps);
+    ID3D10Device_OMSetDepthStencilState(dev, dss, sref); if (dss) ID3D10DepthStencilState_Release(dss);
+    return TRUE;
+}
+
 static void try_capture(void);
 static void try_sun_shadow(void);
 static void sun_by_behaviour(void);
+static BOOL g_onScene;                       /* the draw being counted goes to the scene's depth buffer */
 static void count_draw(void)
 {
-    if (!g_inFx) thr_count();
-    if (!g_inFx && g_curDepth) {
+    if (g_inFx) return;
+    thr_count(); g_onScene = FALSE;
+    if (g_curDepth) {
         DepthTex *e = NULL;
         for (int i = 0; i < g_ndepth; i++) if (g_depths[i].id == g_curId) { e = &g_depths[i]; break; }
         g_dbg.draws++;
         if (e) {
             e->draws++; g_dbg.drawsMatched++;
-            if (cfg.camLink && e->tex == g_lockTex) try_capture();
+            g_onScene = e->tex == g_lockTex;
+            if (cfg.camLink && g_onScene) try_capture();
             else if (cfg.camLink && e->w >= 1024 && e->h >= e->w && (e->w != g_bbW || e->h != g_bbH)) try_sun_shadow();
         }
     }
@@ -650,16 +701,24 @@ static void count_draw(void)
 /* v4.44 scene probe (F9): see probe_draw below */
 static volatile LONG g_probeOn;
 static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig);
-static void h_DrawIndexed_impl(ID3D10Device *dev, UINT c, UINT s, INT b, PFN_DrawIndexed orig_) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); orig_(dev, c, s, b); if (g_probeOn && !g_inFx) probe_draw(dev, 0, c, 1, s, b, 0, (void *)orig_); }
+static BOOL g_wtOn;                          /* the ray tracer collects the scene (worldtrace.h) */
+static void wt_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig);
+static void after_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig)
+{
+    if (g_inFx) return;
+    if (g_probeOn) probe_draw(dev, kind, a, b, c, d, e, orig);
+    else if (g_wtOn && g_onScene) wt_draw(dev, kind, a, b, c, d, e, orig);
+}
+static void h_DrawIndexed_impl(ID3D10Device *dev, UINT c, UINT s, INT b, PFN_DrawIndexed orig_) { if (!g_inFx) { tally(S_DRAWIDX); if (t_curKind) shader_probe(dev); } count_draw(); orig_(dev, c, s, b); after_draw(dev, 0, c, 1, s, b, 0, (void *)orig_); }
 static void STDMETHODCALLTYPE h_DrawIndexed(ID3D10Device *dev, UINT c, UINT s, INT b) { if (t_inB) { o_DrawIndexed(dev, c, s, b); return; } h_DrawIndexed_impl(dev, c, s, b, o_DrawIndexed); }
 static void STDMETHODCALLTYPE h_DrawIndexed_B(ID3D10Device *dev, UINT c, UINT s, INT b) { t_inB++; h_DrawIndexed_impl(dev, c, s, b, (PFN_DrawIndexed)g_o[S_DRAWIDX_B]); t_inB--; }
-static void h_Draw_impl(ID3D10Device *dev, UINT c, UINT s, PFN_Draw orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, c, s); if (g_probeOn && !g_inFx) probe_draw(dev, 1, c, 1, s, 0, 0, (void *)orig_); }
+static void h_Draw_impl(ID3D10Device *dev, UINT c, UINT s, PFN_Draw orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, c, s); after_draw(dev, 1, c, 1, s, 0, 0, (void *)orig_); }
 static void STDMETHODCALLTYPE h_Draw(ID3D10Device *dev, UINT c, UINT s) { if (t_inB) { o_Draw(dev, c, s); return; } h_Draw_impl(dev, c, s, o_Draw); }
 static void STDMETHODCALLTYPE h_Draw_B(ID3D10Device *dev, UINT c, UINT s) { t_inB++; h_Draw_impl(dev, c, s, (PFN_Draw)g_o[S_DRAW_B]); t_inB--; }
-static void h_DrawIdxInst_impl(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst, PFN_DrawIdxInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, ic, n, si, bv, sinst); if (g_probeOn && !g_inFx) probe_draw(dev, 2, ic, n, si, bv, sinst, (void *)orig_); }
+static void h_DrawIdxInst_impl(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst, PFN_DrawIdxInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, ic, n, si, bv, sinst); after_draw(dev, 2, ic, n, si, bv, sinst, (void *)orig_); }
 static void STDMETHODCALLTYPE h_DrawIdxInst(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { if (t_inB) { o_DrawIdxInst(dev, ic, n, si, bv, sinst); return; } h_DrawIdxInst_impl(dev, ic, n, si, bv, sinst, o_DrawIdxInst); }
 static void STDMETHODCALLTYPE h_DrawIdxInst_B(ID3D10Device *dev, UINT ic, UINT n, UINT si, INT bv, UINT sinst) { t_inB++; h_DrawIdxInst_impl(dev, ic, n, si, bv, sinst, (PFN_DrawIdxInst)g_o[S_DIDXINST_B]); t_inB--; }
-static void h_DrawInst_impl(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst, PFN_DrawInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, vc, n, sv, sinst); if (g_probeOn && !g_inFx) probe_draw(dev, 3, vc, n, sv, 0, sinst, (void *)orig_); }
+static void h_DrawInst_impl(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst, PFN_DrawInst orig_) { if (!g_inFx && t_curKind) shader_probe(dev); count_draw(); orig_(dev, vc, n, sv, sinst); after_draw(dev, 3, vc, n, sv, 0, sinst, (void *)orig_); }
 static void STDMETHODCALLTYPE h_DrawInst(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { if (t_inB) { o_DrawInst(dev, vc, n, sv, sinst); return; } h_DrawInst_impl(dev, vc, n, sv, sinst, o_DrawInst); }
 static void STDMETHODCALLTYPE h_DrawInst_B(ID3D10Device *dev, UINT vc, UINT n, UINT sv, UINT sinst) { t_inB++; h_DrawInst_impl(dev, vc, n, sv, sinst, (PFN_DrawInst)g_o[S_DINST_B]); t_inB--; }
 
@@ -1175,13 +1234,14 @@ typedef HRESULT (WINAPI *PFN_MaskEnableAll)(D3D10_STATE_BLOCK_MASK *);
 typedef struct { ID3D10Texture2D *tex; ID3D10RenderTargetView *rtv; ID3D10ShaderResourceView *srv; UINT w, h; } RT;
 enum { RT_DEPTH, RT_ND, RT_RAD, RT_GIRAW, RT_REFLRAW, RT_ACCGI, RT_ACCREFL, RT_META, RT_HISTGI, RT_HISTREFL, RT_PREVMETA, RT_DENA, RT_DENB,
        RT_BENTRAW, RT_ACCBENT, RT_HISTBENT,   /* v4.32 GTAO bent normal: raw, accumulated, history */
+       RT_WGI, RT_WBENT,                      /* the same two with the ray tracer's light and sky added */
        RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_LIGHT, RT_LENS, RT_COUNT };
 #define RT_EFFECTS_END RT_HDR
 enum { CB_LINK = 84, CB_LOOK = 88, CB_LIGHTS = 96 };       /* effect constants, in floats: reprojection and light count, look and film, lights */
 enum { PS_PREPARE, PS_TRACEGI, PS_TRACEREFL, PS_TEMPORAL, PS_STORE, PS_DEN1, PS_DEN2, PS_DEN3, PS_COMPOSITE, PS_TINT,
-       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_LIGHT, PS_LENS, PS_DEPTHCOPY, PS_COUNT };
+       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_LIGHT, PS_LENS, PS_DEPTHCOPY, PS_WORLD, PS_WORLDSEE, PS_COUNT };       /* the last three are compiled apart from the others */
 static const char *k_ps_names[PS_COUNT] = { "PS_Prepare", "PS_TraceGI", "PS_TraceRefl", "PS_Temporal", "PS_Store", "PS_Den1", "PS_Den2", "PS_Den3",
-                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", "PS_Light", "PS_Lens", NULL };
+                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", "PS_Light", "PS_Lens", NULL, NULL, NULL };
 
 static const char k_depthcopy_src[] =
     "Texture2D<float> d : register(t0);\n"
@@ -1227,8 +1287,10 @@ static BOOL rt_create(RT *r, UINT w, UINT h, DXGI_FORMAT f, UINT mips)
 }
 
 static void gq_release(void);
+static void wt_release(void);
 static void fx_release(void)
 {
+    wt_release();
     gq_release();                     /* v4.31 timing queries hold the device: release them with it */
     for (int i = 0; i < 2; i++) if (g_fbStage[i]) { ID3D10Texture2D_Release(g_fbStage[i]); g_fbStage[i] = NULL; }
     g_fbPending = -1; g_fbValid = FALSE;
@@ -1415,7 +1477,7 @@ static BOOL fx_init(IDXGISwapChain *sc)
         UINT hw = fx.w / 2, hh = fx.h / 2;
         BOOL ok = rt_create(&fx.rt[RT_DEPTH], fx.w, fx.h, DXGI_FORMAT_R32_FLOAT, 1) && rt_create(&fx.rt[RT_RAD], hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
         for (int i = RT_ND; ok && i < RT_EFFECTS_END; i++) if (i != RT_RAD) {
-            BOOL traced = i == RT_GIRAW || i == RT_REFLRAW || i == RT_BENTRAW;       /* half the pixels, in a checkerboard */
+            BOOL traced = i == RT_GIRAW || i == RT_REFLRAW || i == RT_BENTRAW || i == RT_WGI || i == RT_WBENT;       /* half the pixels, in a checkerboard */
             ok = rt_create(&fx.rt[i], traced && !fx.legacy ? (hw + 1) / 2 : hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
         }
         ok = ok && rt_create(&fx.rt[RT_LIGHT], fx.w / 8, fx.h / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
@@ -1645,12 +1707,12 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
     static int idx; static BOOL armed, keyWas; static char stamp[32];
     if (stage == 0) {
         {   /* v4.33 F10 cycles the debug views in game: off -> AO -> bent normals -> reflection occlusion -> GI -> reflections -> off */
-            static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 13, 3, 5 };
-            static const char *names[] = { "off (normal picture)", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "13 = far shadows", "3 = light bounce (GI)", "5 = reflections" };
+            static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 13, 3, 5, 14, 15 };
+            static const char *names[] = { "off (normal picture)", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "13 = far shadows", "3 = light bounce (GI)", "5 = reflections", "14 = the ray tracer's world", "15 = open sky" };
             BOOL f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
             if (f10 && !f10Was) {
-                int i = 0; for (int k = 0; k < 7; k++) if (views[k] == g_dbgView) i = k;
-                i = (i + 1) % 7; g_dbgView = views[i];
+                int i = 0; for (int k = 0; k < 9; k++) if (views[k] == g_dbgView) i = k;
+                i = (i + 1) % 9; g_dbgView = views[i];
                 logf_("debug view (F10): %s", names[i]);
             }
             f10Was = f10;
@@ -1825,6 +1887,9 @@ static void gq_collect(void)
         if (ms > g_gpuMsMax) g_gpuMsMax = ms;
     }
 }
+
+#include "worldtrace.h"
+
 static void gq_begin(void)
 {
     gq_init(); if (!g_gqOk) return;
@@ -1978,6 +2043,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
     ID3D10Texture2D_Release(bb);
 
     BOOL live = fx.effects && g_snapValid && fx.frames - g_snapFrame <= 2;
+    wt_frame(live);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     float dt = fx.qpf.QuadPart ? (float)((double)(now.QuadPart - fx.lastT.QuadPart) / (double)fx.qpf.QuadPart) : 0.016f;
     fx.lastT = now;
@@ -2042,9 +2108,10 @@ static void fx_render_inner(IDXGISwapChain *sc)
         UINT tw = fx.legacy ? hw : (hw + 1) / 2;
         if (cfg.gi) run_pass(PS_TRACEGI, 2, og, tw, hh, 2, s2);
         if (cfg.refl && g_raysNow > 0.5f) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, tw, hh, 2, s2);
+        BOOL world = cfg.gi && wt_trace(); int giRaw = world ? RT_WGI : RT_GIRAW, bentRaw = world ? RT_WBENT : RT_BENTRAW;
         ID3D10RenderTargetView *o4[4] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv, r[RT_ACCBENT].rtv };
-        ID3D10ShaderResourceView *s10[10] = { r[RT_GIRAW].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
-                                              NULL, r[RT_BENTRAW].srv, r[RT_HISTBENT].srv };   /* t7 is the colour LUT slot */
+        ID3D10ShaderResourceView *s10[10] = { r[giRaw].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
+                                              NULL, r[bentRaw].srv, r[RT_HISTBENT].srv };   /* t7 is the colour LUT slot */
         run_pass(PS_TEMPORAL, 4, o4, hw, hh, 10, s10);
         if (fx.legacy) {
             ID3D10RenderTargetView *h4[4] = { r[RT_HISTGI].rtv, r[RT_HISTREFL].rtv, r[RT_PREVMETA].rtv, r[RT_HISTBENT].rtv };
@@ -2205,7 +2272,7 @@ typedef struct {
 #define PROBE_DRAWS 12000
 #define PROBE_SO_BYTES (128u << 20)   /* 2.8 M triangles */
 static ProbeDraw *g_pd; static unsigned g_npd, g_soVerts, g_probeIdx, g_probeDropped;
-static ID3D10Buffer *g_soBuf; static ID3D10Query *g_soQ; static ID3D10DepthStencilState *g_dsOff;
+static ID3D10Buffer *g_soBuf; static ID3D10Query *g_soQ;
 
 static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT d, UINT e, void *orig)
 {
@@ -2238,38 +2305,10 @@ static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT 
        triangle and two thirds of every mesh were missing. A strip (topo 5) is stored as its raw strip. */
     unsigned per = tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST || (tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && a >= 3) ? a : 0;
     unsigned verts = per * (kind >= 2 ? b : 1);
-    VSCode *vc = NULL;
-    if (vs) { LOCK(); for (int i = 0; i < g_nvsc; i++) if (g_vsc[i].vs == vs) { vc = &g_vsc[i]; break; } UNLOCK(); }
+    VSCode *vc = vs ? vsc_find(vs) : NULL;
     if (gs) r->flags |= 2; else if (!vc) r->flags |= 4;
     else if ((unsigned long long)(g_soVerts + verts) * 16 > PROBE_SO_BYTES) r->flags |= 8;
-    else if (verts && g_soBuf && g_dsOff) {
-        if (!vc->so) {
-            D3D10_SO_DECLARATION_ENTRY decl = { "SV_POSITION", 0, 0, 4, 0 };
-            if (FAILED(ID3D10Device_CreateGeometryShaderWithStreamOutput(dev, vc->code, vc->len, &decl, 1, 16, &vc->so))) vc->so = NULL;
-        }
-        if (vc->so) {
-            ID3D10PixelShader *ps = NULL; ID3D10Device_PSGetShader(dev, &ps);
-            ID3D10DepthStencilState *dss = NULL; UINT sref = 0; ID3D10Device_OMGetDepthStencilState(dev, &dss, &sref);
-            UINT soff = g_soVerts * 16;
-            ID3D10Device_SOSetTargets(dev, 1, &g_soBuf, &soff);
-            ID3D10Device_GSSetShader(dev, vc->so);
-            o_PSSet(dev, NULL);
-            ID3D10Device_OMSetDepthStencilState(dev, g_dsOff, 0);
-            ID3D10Device_IASetPrimitiveTopology(dev, D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
-            switch (kind) {
-                case 0: ((PFN_DrawIndexed)orig)(dev, a, c, d); break;
-                case 1: ((PFN_Draw)orig)(dev, a, c); break;
-                case 2: ((PFN_DrawIdxInst)orig)(dev, a, b, c, d, e); break;
-                default: ((PFN_DrawInst)orig)(dev, a, b, c, e); break;
-            }
-            ID3D10Device_IASetPrimitiveTopology(dev, tp);
-            ID3D10Buffer *none = NULL; UINT z = 0; ID3D10Device_SOSetTargets(dev, 1, &none, &z);
-            ID3D10Device_GSSetShader(dev, NULL);
-            o_PSSet(dev, ps); if (ps) ID3D10PixelShader_Release(ps);
-            ID3D10Device_OMSetDepthStencilState(dev, dss, sref); if (dss) ID3D10DepthStencilState_Release(dss);
-            r->soFirst = g_soVerts; r->soCount = verts; r->flags |= 1; g_soVerts += verts;
-        }
-    }
+    else if (verts && g_soBuf && so_replay(dev, vc, kind, a, b, c, d, e, orig, g_soBuf, g_soVerts * 16)) { r->soFirst = g_soVerts; r->soCount = verts; r->flags |= 1; g_soVerts += verts; }
     if (vs) ID3D10VertexShader_Release(vs);
     if (gs) ID3D10GeometryShader_Release(gs);
     InterlockedExchange(&busy, 0);
@@ -2399,7 +2438,6 @@ static void probe_present(void)
         D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
         bd.ByteWidth = PROBE_SO_BYTES; bd.Usage = D3D10_USAGE_DEFAULT; bd.BindFlags = D3D10_BIND_STREAM_OUTPUT;
         if (!g_soBuf && FAILED(ID3D10Device_CreateBuffer(dev, &bd, NULL, &g_soBuf))) g_soBuf = NULL;
-        if (!g_dsOff) { D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd); ID3D10Device_CreateDepthStencilState(dev, &dd, &g_dsOff); }
         if (!g_soQ) { D3D10_QUERY_DESC qd = { D3D10_QUERY_SO_STATISTICS, 0 }; ID3D10Device_CreateQuery(dev, &qd, &g_soQ); }
         if (g_pd) {
             g_npd = 0; g_soVerts = 0; g_probeDropped = 0;
@@ -2757,7 +2795,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.52 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.53 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

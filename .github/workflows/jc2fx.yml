@@ -34,6 +34,8 @@ jobs:
         /tmp/camlink_test
         python3 -m ziglang cc -target x86-linux-musl -static -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover -o /tmp/overlay_test tests/overlay_test.c
         /tmp/overlay_test /tmp
+        python3 -m ziglang cc -target x86-linux-musl -static -O2 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover -o /tmp/softrt_test tests/softrt_test.c
+        /tmp/softrt_test
 
     - name: Build
       run: |

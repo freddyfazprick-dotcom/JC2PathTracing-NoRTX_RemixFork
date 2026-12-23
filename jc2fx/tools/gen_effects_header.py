@@ -3,7 +3,7 @@
 import pathlib
 import sys
 
-SHADERS = {'jc2fx_effects': 'k_fx_src', 'overlay': 'k_ov_src'}
+SHADERS = {'jc2fx_effects': 'k_fx_src', 'overlay': 'k_ov_src', 'world': 'k_world_src'}
 
 here = pathlib.Path(__file__).resolve().parent
 root = here if (here / 'jc2fx_effects.hlsl').exists() else here.parent

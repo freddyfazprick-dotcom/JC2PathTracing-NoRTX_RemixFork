@@ -1,7 +1,35 @@
 # Software ray tracing (this fork)
 
 Remix traces with Vulkan ray queries, which need `VK_KHR_ray_query`. This fork replaces them with a BVH traversal in
-compute shaders. Nothing here is implemented yet; this page records the measurements and the design.
+compute shaders. JC2FX already traces the game's world this way; behind Remix's own passes it is still a design.
+
+## The tracer in JC2FX
+| File | Part |
+|---|---|
+| `jc2fx/softrt.h` | The world: meshes, a BVH per mesh, a top tree over the meshes, colours. Plain C without D3D |
+| `jc2fx/worldtrace.h` | Fills it from the running game and uploads the changes |
+| `jc2fx/world.hlsl` | The walk through both trees and the pass that uses it (pixel shader, SM 4.0) |
+| `jc2fx/tests/softrt_test.c` | Checks the walk against brute force, on made-up scenes and on a captured frame |
+
+- **Geometry** comes from the game's own draws. Up to 40 a frame run once more with stream output, so a round over all draws
+  takes about a second. The corners are read back three frames later and go from clip space back to the world. A draw whose
+  depth does not fit the camera used another projection (water, light volumes) and is dropped.
+- **Standing still** is what lets a mesh in: the same draw in the same place twice, 0.4 s apart.
+- **Left out**: blended draws, draws without depth writes and shaders with `discard` (plants, people, cars, roads).
+- **Threads**: a worker builds the trees. It waits until the render thread has uploaded all of its changes.
+- **Light**: a triangle remembers the colour it had when it was last in the picture, relative to the brightness of the day.
+
+Two captured frames, limited to 350 m:
+
+| | Village | Parachute over a base |
+|---|---|---|
+| Meshes, triangles | 803, 160,000 | 181, 43,000 |
+| Memory for triangles and nodes | 10.3 MB | 2.8 MB |
+| Building everything, one CPU thread | 200 ms | 70 ms |
+| Slowest single mesh | 4.1 ms | 4.2 ms |
+| Nodes and leaves per ray, average and most | 31, 158 | 6, 113 |
+
+These counts include plants, which the running game leaves out. The frame time in the game is not measured yet.
 
 ## Measured on the target GPU (GTX 1650 Ti, 4 GB)
 `rtbench` in the JC2-Graphics-Mod-Test repository: 2.7 M triangles, binary SAH BVH, D3D11 compute, median of 15 runs.

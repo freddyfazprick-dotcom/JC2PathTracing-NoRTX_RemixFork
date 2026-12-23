@@ -45,6 +45,7 @@ static const struct { const char *name; float *v; float lo, hi; const char *what
     { "grain", &cfg.grain, 0, 1, "sensor noise", "SensorNoise" },
     { "fringe", &cfg.lensCA, 0, 2, "lens colour fringe", "ChromaticAberration" },
     { "history", &cfg.temporalMax, 1, 64, "frames of light history", "TemporalMax" },
+    { "world", &cfg.world, 0, 2, "ray-traced light of the world", "WorldTrace" },
     { "rays", &g_raysNow, 1, 8, "GI rays right now", NULL },
     { "cap", &cfg.frameCap, -1, 240, "frame cap (-1 auto, 0 off)", "FrameCap" },
 };

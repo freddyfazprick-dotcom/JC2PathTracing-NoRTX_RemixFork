@@ -430,7 +430,7 @@ void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, 
     oRefl = lerp(clamp(t4.SampleLevel(sLinear, puv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
     oMeta = float4(z, l, len, 0);
     float4 hb = t9.SampleLevel(sLinear, puv, 0);
-    oBent = dot(hb.xyz, hb.xyz) > 0.25 ? float4(lerp(hb.xyz, curB.xyz, a), 1) : curB;   // no history yet: take this frame
+    oBent = dot(hb.xyz, hb.xyz) > 0.25 ? lerp(hb, curB, a) : curB;   // no history yet: take this frame
 }
 
 // ---------------------------------------------------------------- 5. a-trous denoise: t0 = src, t1 = ND, t2 = meta
@@ -527,6 +527,19 @@ float3 LeafGlow(float3 hdr, float3 dirV, float sunlit, float ao)
     return hdr + through * leaf * toward * toward * toward * lerp(0.35, 1.0, sunlit) * ao * g_film.x * 0.5;
 }
 
+// The share of the sky that no building or hill hides (world.hlsl), smoothed over the neighbours at the same distance.
+float SkySeen(float2 uv, float z)
+{
+    float sum = 0, wsum = 0;
+    [unroll] for (int i = 0; i < 8; i++)
+    {
+        float2 o = i < 4 ? float2(i < 2 ? -1.0 : 1.0, (i & 1) ? 1.5 : -1.5) : float2(i < 6 ? -3.5 : 3.5, (i & 1) ? 2.5 : -2.5), q = uv + o * g_half.zw;
+        float w = exp(-abs(t3.SampleLevel(sPoint, q, 0).w - z) / (z * 0.04 + 1e-3)) + 1e-4;
+        sum += t5.SampleLevel(sLinear, q, 0).w * w; wsum += w;
+    }
+    return saturate(sum / wsum);
+}
+
 float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float2 px = g_screen.zw;
@@ -554,7 +567,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         if (g_fx2.x > 0.5)
         {
             float4 gi = Upsample(t1, uv, z);
-            if (dbg == 3) return DBG(ToGamma(TM(gi.rgb * g_gi.x)));
+            if (dbg == 3 || dbg == 14) return DBG(ToGamma(TM(gi.rgb * g_gi.x)));
             if (dbg == 4) return DBG(pow(saturate(gi.a), g_fx4.z > 0.5 ? 1.0 : 1.6).xxx);
             if (dbg == 11) return DBG(Upsample(t5, uv, z).xyz * 0.5 + 0.5);
             // ray AO counted hits and needed a 1.6 power to look right; GTAO is already the exact cosine-weighted value
@@ -617,7 +630,9 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                 hdr *= 1.0 - occ * fadeIn * g_fx4.w * sunlit * saturate(ndl * 3.0) * 0.55;
             }
         }
-        if (g_look.x > 0.0) hdr = Skylight(hdr, uv, aoS, sky, g_look.x);
+        float skySeen = SkySeen(uv, z);
+        if (dbg == 15) return DBG(skySeen.xxx);
+        if (g_look.x > 0.0) hdr = Skylight(hdr, uv, aoS, sky, g_look.x * lerp(0.25, 1.0, skySeen));
         if (g_film.x > 0.0 && g_sun.w > 0.5 && z > 2.0 && z < 600.0) hdr = LeafGlow(hdr, normalize(UVToView(uv, 1.0)), sunlit, aoS);
         if (g_fx2.y > 0.5)
         {

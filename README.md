@@ -18,7 +18,8 @@ The goal is path tracing for Just Cause 2, a 32-bit DirectX 10 game, on graphics
 | Camera over the 32-bit to 64-bit bridge | code written, not run yet |
 | Read the game's camera and meshes from JC2FX | measured on captures ([details](documentation/JustCause2Scene.md)) |
 | Send meshes, materials and lights to the renderer | planned |
-| Software ray tracing: a compute-shader BVH behind Remix's `RayQuery` calls | planned |
+| Software ray tracing in the game: JC2FX traces the live world for bounce light and open sky | built, checked on captures ([details](documentation/SoftwareRayTracing.md)) |
+| Software ray tracing in Remix: the same BVH behind its `RayQuery` calls | planned |
 
 This repository holds source code only. It contains no files from any game.
 

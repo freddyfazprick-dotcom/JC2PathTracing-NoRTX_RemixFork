@@ -151,6 +151,15 @@ never entered, and Alt+Tab switches at once. The mouse is locked to the picture 
 - When the new shaders do not compile, JC2FX uses the v4.48 shaders with their own pass order. `JC2FX.log` says so.
 - `tests/offline_frame.py` runs the shaders on an F11 capture without the game.
 
+**New in v4.53: software ray tracer** (`WorldTrace`, console variable `world`)
+
+- JC2FX keeps a copy of the solid world within 350 m and traces rays through it in a pixel shader. No ray tracing hardware
+  or driver support is needed ([how it works](../documentation/SoftwareRayTracing.md)).
+- **Light from outside the picture**: a sunlit wall behind the camera lights the ground in front of it.
+- **Open sky**: under roofs and in alleys less skylight arrives than on a field.
+- Plants, people, cars and roads are not in it, because their shaders cut holes. Moving things join once they stand still.
+- F10 shows the ray tracer's world (view 14) and the open sky (view 15).
+
 **New in v4.52: menu and messages** (needs JC2Mod 1.5)
 
 - **Insert** opens the menu: Rico, Mother Base, nemeses, intel, picture and options. Tab changes the page, the arrows
