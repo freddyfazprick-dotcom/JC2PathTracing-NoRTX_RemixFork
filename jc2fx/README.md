@@ -117,3 +117,20 @@ frame (`JC2Mod_scene_NNN.bin`). The first probe also logs whether the driver off
 ## v4.45 - full screen with instant Alt+Tab
 `BorderlessFix` is on by default: the game runs in a borderless window over the whole monitor, exclusive full screen is
 never entered, and Alt+Tab switches at once. The mouse is locked to the picture only while the game is in front.
+
+## v4.47 - the right camera
+- **Camera**: JC2FX now reads the camera from the constants that every scene draw gets. Before, it looked only at some
+  objects' constants and gave up after 96 draws, while the first usable object came near draw 280. It then worked with
+  the settings-file FOV or an old camera, so GI, reflections, haze, contact shadows, game lights and the reprojection
+  were wrong or off.
+- **Depth**: the near plane is taken at the camera's position (0.5 m) and the 50 km far plane is included. Before, the
+  value drifted with the position on the map, which scaled all distances wrongly.
+- **Scene probe (F9)**: saves every vertex. Before, two of each triangle's three were missing on DXVK. File version 2.
+- `JC2FX.log` says every 10 s for how many frames the camera was known.
+
+## Building
+```bash
+zig cc -target x86-windows-gnu -shared -O2 -Wall -Wextra -Wno-unused-parameter -o dxgi.dll jc2fx.c dxgi.def
+```
+After a change to `jc2fx_effects.hlsl`, run `python3 tools/gen_effects_header.py`. `tests/camlink_test.c` checks the
+camera code and also takes `JC2FX_scene_*.bin` files.

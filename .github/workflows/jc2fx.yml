@@ -1,0 +1,49 @@
+name: JC2FX
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ 'jc2fx/**', '.github/workflows/jc2fx.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The 32-bit dxgi.dll that sits next to JustCause2.exe.
+  jc2fx:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: jc2fx
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        sparse-checkout: jc2fx
+
+    - name: Install Zig
+      run: pip install --user ziglang==0.17.1
+
+    - name: Check the generated shader header
+      run: python3 tools/gen_effects_header.py --check
+
+    - name: Test
+      run: |
+        python3 -m ziglang cc -target x86-linux-musl -static -O1 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover -o /tmp/camlink_test tests/camlink_test.c
+        /tmp/camlink_test
+
+    - name: Build
+      run: |
+        mkdir -p out
+        python3 -m ziglang cc -target x86-windows-gnu -shared -O2 -Wall -Wextra -Wno-unused-parameter -Werror -o out/dxgi.dll jc2fx.c dxgi.def
+        rm -f out/*.pdb out/*.lib
+        cp JC2FX.ini README.md out/
+
+    - name: Upload
+      uses: actions/upload-artifact@v7
+      with:
+        name: jc2fx
+        path: jc2fx/out
+        if-no-files-found: error
+        retention-days: 30

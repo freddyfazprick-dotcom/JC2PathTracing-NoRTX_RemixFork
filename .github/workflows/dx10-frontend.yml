@@ -3,7 +3,7 @@ name: DX10 front end
 on:
   push:
     branches: [ main ]
-    paths-ignore: [ '**.md' ]
+    paths-ignore: [ '**.md', 'jc2fx/**', '.github/workflows/jc2fx.yml' ]
   workflow_dispatch:
 
 permissions:

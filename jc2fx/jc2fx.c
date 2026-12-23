@@ -28,6 +28,7 @@
 #include <stdarg.h>
 #include <math.h>
 #include "jc2fx_effects.h"
+#include "camlink.h"
 #include "jc2fx_effects_safe.h"
 #include "jc2fx_effects_v431.h"
 
@@ -673,7 +674,7 @@ static PFN_BufMap o_BufMap; static PFN_BufUnmap o_BufUnmap;
    slow: DXVK keeps small dynamic buffers in video memory, so every read crossed the PCIe bus, thousands of times a frame. */
 typedef struct { __attribute__((aligned(16))) float stage[128]; float data[128]; ID3D10Buffer *buf; UINT size; void *mapped; BOOL staged; } CBShadow;
 static CBShadow *g_cbs;                        /* open-addressing hash table keyed by buffer pointer */
-static ID3D10Buffer *volatile g_vsCB1, *volatile g_psCB0;   /* device state, shared by all threads */
+static ID3D10Buffer *volatile g_vsCB0, *volatile g_vsCB1, *volatile g_psCB0;   /* device state, shared by all threads */
 
 static CBShadow *cb_find(ID3D10Buffer *b, BOOL insert)
 {
@@ -742,6 +743,7 @@ static void STDMETHODCALLTYPE h_UpdateSub(ID3D10Device *dev, ID3D10Resource *r, 
 static void STDMETHODCALLTYPE h_UpdateSub_B(ID3D10Device *dev, ID3D10Resource *r, UINT sub, const D3D10_BOX *box, const void *src, UINT rp, UINT dp) { t_inB++; h_UpdateSub_impl(dev, r, sub, box, src, rp, dp, (PFN_UpdateSub)g_o[S_UPD_B]); t_inB--; }
 static void h_VSSetCB_impl(ID3D10Device *dev, UINT start, UINT n, ID3D10Buffer *const *b, PFN_SetCB orig_)
 {
+    if (!g_inFx && b && start == 0 && n > 0) g_vsCB0 = b[0];
     if (!g_inFx && b && start <= 1 && start + n > 1) g_vsCB1 = b[1 - start];
     orig_(dev, start, n, b);
 }
@@ -778,36 +780,6 @@ static struct {
     unsigned long long frame;
 } cam;
 
-static BOOL inv4(const float *m, float *o)
-{
-    float a[16]; memcpy(a, m, sizeof a);
-    float inv[16];
-    inv[0] = a[5]*a[10]*a[15]-a[5]*a[11]*a[14]-a[9]*a[6]*a[15]+a[9]*a[7]*a[14]+a[13]*a[6]*a[11]-a[13]*a[7]*a[10];
-    inv[4] = -a[4]*a[10]*a[15]+a[4]*a[11]*a[14]+a[8]*a[6]*a[15]-a[8]*a[7]*a[14]-a[12]*a[6]*a[11]+a[12]*a[7]*a[10];
-    inv[8] = a[4]*a[9]*a[15]-a[4]*a[11]*a[13]-a[8]*a[5]*a[15]+a[8]*a[7]*a[13]+a[12]*a[5]*a[11]-a[12]*a[7]*a[9];
-    inv[12] = -a[4]*a[9]*a[14]+a[4]*a[10]*a[13]+a[8]*a[5]*a[14]-a[8]*a[6]*a[13]-a[12]*a[5]*a[10]+a[12]*a[6]*a[9];
-    inv[1] = -a[1]*a[10]*a[15]+a[1]*a[11]*a[14]+a[9]*a[2]*a[15]-a[9]*a[3]*a[14]-a[13]*a[2]*a[11]+a[13]*a[3]*a[10];
-    inv[5] = a[0]*a[10]*a[15]-a[0]*a[11]*a[14]-a[8]*a[2]*a[15]+a[8]*a[3]*a[14]+a[12]*a[2]*a[11]-a[12]*a[3]*a[10];
-    inv[9] = -a[0]*a[9]*a[15]+a[0]*a[11]*a[13]+a[8]*a[1]*a[15]-a[8]*a[3]*a[13]-a[12]*a[1]*a[11]+a[12]*a[3]*a[9];
-    inv[13] = a[0]*a[9]*a[14]-a[0]*a[10]*a[13]-a[8]*a[1]*a[14]+a[8]*a[2]*a[13]+a[12]*a[1]*a[10]-a[12]*a[2]*a[9];
-    inv[2] = a[1]*a[6]*a[15]-a[1]*a[7]*a[14]-a[5]*a[2]*a[15]+a[5]*a[3]*a[14]+a[13]*a[2]*a[7]-a[13]*a[3]*a[6];
-    inv[6] = -a[0]*a[6]*a[15]+a[0]*a[7]*a[14]+a[4]*a[2]*a[15]-a[4]*a[3]*a[14]-a[12]*a[2]*a[7]+a[12]*a[3]*a[6];
-    inv[10] = a[0]*a[5]*a[15]-a[0]*a[7]*a[13]-a[4]*a[1]*a[15]+a[4]*a[3]*a[13]+a[12]*a[1]*a[7]-a[12]*a[3]*a[5];
-    inv[14] = -a[0]*a[5]*a[14]+a[0]*a[6]*a[13]+a[4]*a[1]*a[14]-a[4]*a[2]*a[13]-a[12]*a[1]*a[6]+a[12]*a[2]*a[5];
-    inv[3] = -a[1]*a[6]*a[11]+a[1]*a[7]*a[10]+a[5]*a[2]*a[11]-a[5]*a[3]*a[10]-a[9]*a[2]*a[7]+a[9]*a[3]*a[6];
-    inv[7] = a[0]*a[6]*a[11]-a[0]*a[7]*a[10]-a[4]*a[2]*a[11]+a[4]*a[3]*a[10]+a[8]*a[2]*a[7]-a[8]*a[3]*a[6];
-    inv[11] = -a[0]*a[5]*a[11]+a[0]*a[7]*a[9]+a[4]*a[1]*a[11]-a[4]*a[3]*a[9]-a[8]*a[1]*a[7]+a[8]*a[3]*a[5];
-    inv[15] = a[0]*a[5]*a[10]-a[0]*a[6]*a[9]-a[4]*a[1]*a[10]+a[4]*a[2]*a[9]+a[8]*a[1]*a[6]-a[8]*a[2]*a[5];
-    float det = a[0]*inv[0]+a[1]*inv[4]+a[2]*inv[8]+a[3]*inv[12];
-    if (fabsf(det) < 1e-12f) return FALSE;
-    for (int i = 0; i < 16; i++) o[i] = inv[i] / det;
-    return TRUE;
-}
-static void mul4(const float *a, const float *b, float *o)      /* row-major, row-vector convention: o = a * b */
-{
-    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++)
-        o[r*4+c] = a[r*4+0]*b[0*4+c] + a[r*4+1]*b[1*4+c] + a[r*4+2]*b[2*4+c] + a[r*4+3]*b[3*4+c];
-}
 static BOOL sun_layout_ok(const CBShadow *g)
 {
     if (!g || g->size < 96) return FALSE;
@@ -818,29 +790,22 @@ static BOOL sun_layout_ok(const CBShadow *g)
     float dx = cp[0] - cam.campos[0], dy = cp[1] - cam.campos[1], dz = cp[2] - cam.campos[2];
     return dx*dx + dy*dy + dz*dz < 4.0f;                                               /* followed by this frame's camera position */
 }
+static unsigned g_camGlobals, g_camObject;              /* frames whose camera came from each source, for the log */
 static void try_capture(void)
 {
-    if (cam.frame == g_frameNo + 1 || cam.tries > 96) return;     /* one camera per frame, bounded effort */
+    /* v4.47: the frame's globals (VS cb0) carry the camera from the first scene draw on. Before, only the per-object constants
+       were tried, for the first 96 scene draws; the first object that has them comes near draw 280, so the camera stayed whatever
+       it was earlier (a loading screen's, or none) and every depth effect worked from the wrong place. */
+    if (cam.frame == g_frameNo + 1 || cam.tries > 1000) return;     /* one camera per frame, bounded effort */
     cam.tries++;
-    CBShadow *e = cb_find(g_vsCB1, FALSE);
-    if (!e || e->size < 128) return;
-    const float *wvp = e->data, *w = e->data + 16;
-    if (fabsf(w[3]) > 1e-4f || fabsf(w[7]) > 1e-4f || fabsf(w[11]) > 1e-4f || fabsf(w[15] - 1.0f) > 1e-4f) return;  /* World must be affine */
-    float winv[16], vp[16];
-    if (!inv4(w, winv)) return;
-    mul4(winv, wvp, vp);
-    /* signature of JC2's reversed infinite projection: z column = (0, 0, 0, near) */
-    float zc = fabsf(vp[2]) + fabsf(vp[6]) + fabsf(vp[10]);
-    float c2 = sqrtf(vp[3]*vp[3] + vp[7]*vp[7] + vp[11]*vp[11]);
-    if (zc > 1e-3f || vp[14] < 0.01f || vp[14] > 5.0f || fabsf(c2 - 1.0f) > 0.02f) return;
-    float p00 = sqrtf(vp[0]*vp[0] + vp[4]*vp[4] + vp[8]*vp[8]), p11 = sqrtf(vp[1]*vp[1] + vp[5]*vp[5] + vp[9]*vp[9]);
-    if (p00 < 0.1f || p11 < 0.1f || p11 > 20.0f) return;
+    CamView cv; BOOL fromGlobals = FALSE;
+    CBShadow *e = cb_find(g_vsCB0, FALSE);
+    if (e && cam_from_globals(e->data, e->size, &cv)) fromGlobals = TRUE;
+    else if (!(e = cb_find(g_vsCB1, FALSE)) || !cam_from_object(e->data, e->size, &cv)) return;
     if (cam.valid) { memcpy(cam.prevVP, cam.vp, sizeof cam.vp); cam.prevValid = (cam.frame == g_frameNo); }
-    for (int i = 0; i < 3; i++) { cam.axis[0][i] = vp[i*4+0] / p00; cam.axis[1][i] = vp[i*4+1] / p11; cam.axis[2][i] = vp[i*4+3] / c2; }
-    for (int i = 0; i < 3; i++)
-        cam.campos[i] = -(vp[12] / p00 * cam.axis[0][i] + vp[13] / p11 * cam.axis[1][i] + vp[15] / c2 * cam.axis[2][i]);
-    cam.tanHalf = 1.0f / p11; cam.aspect = p11 / p00; cam.nearZ = vp[14];
-    memcpy(cam.vp, vp, sizeof vp);
+    memcpy(cam.axis, cv.axis, sizeof cam.axis); memcpy(cam.campos, cv.pos, sizeof cam.campos); memcpy(cam.vp, cv.vp, sizeof cam.vp);
+    cam.tanHalf = cv.tanHalf; cam.aspect = cv.aspect; cam.nearZ = cv.nearZ;
+    if (fromGlobals) g_camGlobals++; else g_camObject++;
     cam.valid = TRUE; cam.frame = g_frameNo + 1;
     { static unsigned long long sbFrame = ~0ull; if (sbFrame != g_frameNo) { sbFrame = g_frameNo; sun_by_behaviour(); } }
     /* v4.18 sun: JC2's lit pixel shaders read cb0[3] = sun colour, cb0[4] = sun direction, cb0[5] = camera position.
@@ -2091,7 +2056,9 @@ static void fx_render_inner(IDXGISwapChain *sc)
     capture_frame(sc, 1);
     g_inFx = FALSE;
     if (DIAG_FRAME(fx.frames)) {
-        if (cam.valid)
+        if (cam.valid && g_frameNo + 1 - cam.frame > 2)
+            logf_("engine link: the camera is %llu frames old (at %.1f %.1f %.1f) - nothing in this frame matched", g_frameNo + 1 - cam.frame, cam.campos[0], cam.campos[1], cam.campos[2]);
+        else if (cam.valid)
             logf_("engine link: camera captured (vertical FOV %.1f deg, aspect %.3f, near %.3f m, camera at %.1f %.1f %.1f), sun %s (%.2f %.2f %.2f, colour %.2f %.2f %.2f)",
                   2.0f * atanf(cam.tanHalf) * 57.2958f, cam.aspect, cam.nearZ, cam.campos[0], cam.campos[1], cam.campos[2],
                   cam.sunValid ? "captured" : "not found", cam.sun[0], cam.sun[1], cam.sun[2], cam.sunCol[0], cam.sunCol[1], cam.sunCol[2]);
@@ -2223,7 +2190,9 @@ static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT 
     UNLOCK();
     for (int i = 0; i < 3; i++) if (cbs[i]) ID3D10Buffer_Release(cbs[i]);
     /* stream-output replay (triangle lists and strips, no game geometry shader) */
-    unsigned per = tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST ? a : tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && a >= 3 ? (a - 2) * 3 : 0;
+    /* v4.47: replayed as points, which writes one vertex per index in index order. As triangles, DXVK wrote one vertex per
+       triangle and two thirds of every mesh were missing. A strip (topo 5) is stored as its raw strip. */
+    unsigned per = tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST || (tp == D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP && a >= 3) ? a : 0;
     unsigned verts = per * (kind >= 2 ? b : 1);
     VSCode *vc = NULL;
     if (vs) { LOCK(); for (int i = 0; i < g_nvsc; i++) if (g_vsc[i].vs == vs) { vc = &g_vsc[i]; break; } UNLOCK(); }
@@ -2242,12 +2211,14 @@ static void probe_draw(ID3D10Device *dev, int kind, UINT a, UINT b, UINT c, INT 
             ID3D10Device_GSSetShader(dev, vc->so);
             o_PSSet(dev, NULL);
             ID3D10Device_OMSetDepthStencilState(dev, g_dsOff, 0);
+            ID3D10Device_IASetPrimitiveTopology(dev, D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
             switch (kind) {
                 case 0: ((PFN_DrawIndexed)orig)(dev, a, c, d); break;
                 case 1: ((PFN_Draw)orig)(dev, a, c); break;
                 case 2: ((PFN_DrawIdxInst)orig)(dev, a, b, c, d, e); break;
                 default: ((PFN_DrawInst)orig)(dev, a, b, c, e); break;
             }
+            ID3D10Device_IASetPrimitiveTopology(dev, tp);
             ID3D10Buffer *none = NULL; UINT z = 0; ID3D10Device_SOSetTargets(dev, 1, &none, &z);
             ID3D10Device_GSSetShader(dev, NULL);
             o_PSSet(dev, ps); if (ps) ID3D10PixelShader_Release(ps);
@@ -2327,7 +2298,7 @@ static void probe_present(void)
         float mn[3] = { 1e30f, 1e30f, 1e30f }, mx[3] = { -1e30f, -1e30f, -1e30f }; unsigned inWorld = 0, tris = g_soVerts / 3;
         float inv[16]; BOOL hasInv = cam.valid && inv4(cam.vp, inv);
         if (f) {
-            unsigned hdr[8] = { 0x4E435332u /* "2SCN" */, 1, g_npd, g_soVerts, (unsigned)sizeof(ProbeDraw), (unsigned)g_frameNo, (unsigned)hasInv, 0 };
+            unsigned hdr[8] = { 0x4E435332u /* "2SCN" */, 2, g_npd, g_soVerts, (unsigned)sizeof(ProbeDraw), (unsigned)g_frameNo, (unsigned)hasInv, 0 };
             fwrite(hdr, 4, 8, f);
             fwrite(cam.vp, 4, 16, f); fwrite(cam.axis, 4, 9, f); fwrite(cam.campos, 4, 3, f);
             float camx[4] = { cam.tanHalf, cam.aspect, cam.nearZ, (float)g_bbW }; fwrite(camx, 4, 4, f);
@@ -2474,6 +2445,7 @@ static void perf_line(void)
           n * 1000.0 / t, worst, slow, g_pmsFx / n, g_pmsMod / n, g_pmsPace / n, g_pmsPresent / n, g_gpuMs < 0 ? 0.0 : g_gpuMs, ps,
           (double)(g_dbg.draws - ld) / n, (double)(g_pomDraws - lp) / n, (double)(g_ggxDraws - lg) / n, g_vramUse, g_vramBudget,
           g_hdDone, g_hdMatch, g_hdSeen, (long)(g_hdExtra >> 20), g_hdHeights);
+    static unsigned cg, co; logf_("  camera known in %u of %u frames (%u from the frame globals, %u from an object)", g_camGlobals - cg + g_camObject - co, n, g_camGlobals - cg, g_camObject - co); cg = g_camGlobals; co = g_camObject;
     if (g_hdNoRoom || g_hdSmaller || g_hdFail) logf_("  HD textures: %ld loaded one size smaller and %ld left out to stay inside video memory, %ld failed", g_hdSmaller, g_hdNoRoom, g_hdFail);
     ld = g_dbg.draws; lp = g_pomDraws; lg = g_ggxDraws; start = now; n = slow = 0; worst = 0;
     g_pmsFx = g_pmsMod = g_pmsPace = g_pmsPresent = 0; memset(g_passMs, 0, sizeof g_passMs); g_passN = 0;
@@ -2728,7 +2700,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.46 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.47 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

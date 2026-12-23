@@ -1,5 +1,5 @@
 // JC2FX effects - screen-space ray traced GI/AO, reflections, temporal denoise, composite (D3D10 / SM 4.0).
-// t-slot use differs per pass; see the C side. JC2 depth is reversed with an infinite far plane: viewZ = near / depth.
+// t-slot use differs per pass; see the C side. JC2 depth is reversed with the far plane at 50 km: depth = near / viewZ - near / 50000.
 
 cbuffer P : register(b0)
 {
@@ -108,10 +108,10 @@ float3 InvToneMap(float3 c)
     return c * (InvTM(L.xxx).x / max(L, 1e-5));
 }
 
+float RawViewZ(float d) { return g_cam.z / (max(d, 0.0) + g_cam.z / 50000.0); }   // 50000 m for an empty pixel
 float ViewZFromDepth(float d)
 {
-    float far = g_cam.w;
-    return d <= g_cam.z / far ? far : min(g_cam.z / d, far);
+    return min(RawViewZ(d), g_cam.w);
 }
 bool IsSky(float z) { return z >= g_cam.w * 0.999; }
 float3 ViewToWorld(float3 v) { return float3(g_ax0.w, g_ax1.w, g_ax2.w) + v.x * g_ax0.xyz + v.y * g_ax1.xyz + v.z * g_ax2.xyz; }
@@ -790,7 +790,7 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float d = RawDepth(uv);
         if (!RawSky(d))
         {
-            float dist = length(UVToView(uv, g_cam.z / d));
+            float dist = length(UVToView(uv, RawViewZ(d)));
             float3 T = Transmittance(dist);
             if (dbg == 7) return float4(T, 1);
             float3 inscatter = adapt.rgb;
@@ -917,7 +917,7 @@ void PS_AA_body(float4 vpos, float2 uv, out float4 oColor, out float4 oHist)
         }
         else
         {
-            float3 wp = ViewToWorld(UVToView(uv, g_cam.z / d));
+            float3 wp = ViewToWorld(UVToView(uv, RawViewZ(d)));
             clip = wp.x * g_pvp0 + wp.y * g_pvp1 + wp.z * g_pvp2 + g_pvp3;
         }
         float2 puv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
