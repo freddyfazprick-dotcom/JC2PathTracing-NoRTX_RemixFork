@@ -118,6 +118,14 @@ frame (`JC2Mod_scene_NNN.bin`). The first probe also logs whether the driver off
 `BorderlessFix` is on by default: the game runs in a borderless window over the whole monitor, exclusive full screen is
 never entered, and Alt+Tab switches at once. The mouse is locked to the picture only while the game is in front.
 
+## v4.48 - the freeze while loading
+- An HD texture can have another format than the one it replaces (DXT1 becomes DXT5 when it gains a height map). The view
+  the game makes of it was corrected only in `CreateShaderResourceView`; on a Direct3D 10.1 device - always the case on
+  DXVK - the game uses `CreateShaderResourceView1`. The driver refused the view (`E_INVALIDARG`), and the game's own error
+  routine suspended all its threads and then waited for a lock one of them held: a freeze without a message.
+- Both calls are corrected now, and a refused view of a plain 2D texture is logged and replaced by the default view.
+- `hook check` no longer reports functions that were only ever hooked through the table.
+
 ## v4.47 - the right camera
 - **Camera**: JC2FX now reads the camera from the constants that every scene draw gets. Before, it looked only at some
   objects' constants and gave up after 96 draws, while the first usable object came near draw 280. It then worked with

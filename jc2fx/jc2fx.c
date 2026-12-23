@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <d3d10.h>
+#include <d3d10_1.h>
 #include <dxgi.h>
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
@@ -212,7 +213,7 @@ enum { S_OMSET, S_CLEAR, S_DRAWIDX, S_DRAW, S_DIDXINST, S_DINST, S_UPD, S_VSCB, 
 static __thread int t_inB;   /* inside a second-route hook: a nested call through the first route only passes through */
 static void *volatile g_o[S_N];
 static unsigned char *g_stubs; static int g_nstub;
-static void *g_hookedFn[128]; static int g_nhookedFn;
+static void *g_hookedFn[128]; static BOOL g_hookedInline[128]; static int g_nhookedFn;
 static int g_nHot, g_nTable;
 typedef struct { int slot; void *orig; unsigned long long n; } Route;
 static Route g_routes[48]; static int g_nroutes;
@@ -280,7 +281,7 @@ static const char *hook_method(void **vt, size_t idx, int slot, void *hook)
     for (int i = 0; i < g_nhookedFn; i++) if (g_hookedFn[i] == fn) return "already";
     if (g_nhookedFn >= 128) return "FAILED";
     void *stub = make_stub(slot, (unsigned char *)fn + 2, hook);
-    if (stub && hot_patch((unsigned char *)fn, stub)) { g_hookedFn[g_nhookedFn++] = fn; g_nHot++; if (!g_o[slot]) g_o[slot] = (unsigned char *)fn + 2; return "function"; }
+    if (stub && hot_patch((unsigned char *)fn, stub)) { g_hookedInline[g_nhookedFn] = TRUE; g_hookedFn[g_nhookedFn++] = fn; g_nHot++; if (!g_o[slot]) g_o[slot] = (unsigned char *)fn + 2; return "function"; }
     stub = make_stub(slot, fn, hook);
     if (!stub) return "FAILED";
     DWORD old;
@@ -1049,6 +1050,7 @@ static void check_hooks(void)
     int broken = 0;
     for (int i = 0; i < g_nhookedFn; i++) {
         unsigned char *f = (unsigned char *)g_hookedFn[i];
+        if (!g_hookedInline[i]) continue;                    /* hooked through the table only: the function itself was never touched */
         if (f[-5] == 0xE9 && f[0] == 0xEB && f[1] == 0xF9) continue;
         if (is_stub(f)) continue;
         char mb[160]; broken++;
@@ -1141,6 +1143,13 @@ static void hook_device(ID3D10Device *dev)
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateVertexShader), (void *)h_CreateVS))) o_CreateVS = (PFN_CreateVS)p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateDepthStencilView), (void *)h_CreateDSV))) o_CreateDSV = (PFN_CreateDSV)p;
     if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateShaderResourceView), (void *)h_CreateSRV))) o_CreateSRV = (PFN_CreateSRV)p;
+    {   ID3D10Device1 *d1 = NULL;                            /* v4.48: the call the game really uses on a 10.1 device */
+        if (SUCCEEDED(ID3D10Device_QueryInterface(dev, &IID_Dev1_, (void **)&d1)) && d1) {
+            if ((p = patch_vtable(d1, VTIDX(ID3D10Device1Vtbl, CreateShaderResourceView1), (void *)h_CreateSRV1))) o_CreateSRV1 = (PFN_CreateSRV1)p;
+            ID3D10Device1_Release(d1);
+        }
+        logf_("texture views: hooked CreateShaderResourceView%s", o_CreateSRV1 ? " and CreateShaderResourceView1" : " (no Direct3D 10.1 device)");
+    }
     if (cfg.camLink)
         if ((p = patch_vtable(dev, VTIDX(ID3D10DeviceVtbl, CreateBuffer), (void *)h_CreateBuffer))) o_CreateBuffer = (PFN_CreateBuffer)p;
     g_dev = dev; g_devVt = *(void ***)dev;
@@ -2700,7 +2709,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.47 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.48 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

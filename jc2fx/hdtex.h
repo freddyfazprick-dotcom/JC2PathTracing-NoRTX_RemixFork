@@ -153,23 +153,52 @@ static BOOL hd_try(ID3D10Device *dev, const D3D10_TEXTURE2D_DESC *d, const D3D10
     if (c <= 5) logf_("HD textures: %ux%u DXT%d -> %ux%u DXT%d%s", d->Width, d->Height, kind, tw, th, t->fmt, height ? " (now with a height map)" : "");
     return TRUE;
 }
-/* the game names the format of the texture it asked for: follow the format the texture really has */
+/* The game names the format of the texture it asked for, but the HD version can have another one (DXT1 -> DXT5 with a height
+   map). Follow the format the texture really has; FALSE: nothing to change. */
+static BOOL srv_format(ID3D10Resource *r, DXGI_FORMAT asked, int dimension, DXGI_FORMAT *use)
+{
+    if (!r || !bc_kind(asked) || dimension != D3D10_SRV_DIMENSION_TEXTURE2D || !g_hdDone) return FALSE;
+    D3D10_RESOURCE_DIMENSION dim; ID3D10Resource_GetType(r, &dim);
+    if (dim != D3D10_RESOURCE_DIMENSION_TEXTURE2D) return FALSE;
+    D3D10_TEXTURE2D_DESC t; ID3D10Texture2D_GetDesc((ID3D10Texture2D *)r, &t);
+    if (!bc_kind(t.Format) || bc_kind(t.Format) == bc_kind(asked)) return FALSE;
+    int s = (asked - 70) % 3;
+    *use = (DXGI_FORMAT)(70 + (t.Format - 70) / 3 * 3 + (s ? s : 1));
+    return TRUE;
+}
+static volatile LONG g_srvFixed, g_srvRescued;
+/* A view the driver refuses ends the game: its error routine suspends every other thread and then waits for Direct3D's lock,
+   which one of those threads can hold - a freeze with no message. A plain 2D texture always has a default view: use that. */
+static BOOL srv_can_rescue(ID3D10Resource *r, DXGI_FORMAT asked, HRESULT hr)
+{
+    D3D10_RESOURCE_DIMENSION dim; if (!r) return FALSE;
+    ID3D10Resource_GetType(r, &dim); if (dim != D3D10_RESOURCE_DIMENSION_TEXTURE2D) return FALSE;
+    D3D10_TEXTURE2D_DESC t; ID3D10Texture2D_GetDesc((ID3D10Texture2D *)r, &t);
+    BOOL can = bc_kind(t.Format) && t.ArraySize == 1;
+    LONG n = InterlockedIncrement(&g_srvRescued);
+    if (n <= 20) logf_("texture view refused (0x%08lx): %ux%u format %d, asked for format %d%s", (unsigned long)hr, t.Width, t.Height, t.Format, asked, can ? " - using the default view" : "");
+    return can;
+}
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSRV)(ID3D10Device *, ID3D10Resource *, const D3D10_SHADER_RESOURCE_VIEW_DESC *, ID3D10ShaderResourceView **);
 static PFN_CreateSRV o_CreateSRV;
 static HRESULT STDMETHODCALLTYPE h_CreateSRV(ID3D10Device *dev, ID3D10Resource *r, const D3D10_SHADER_RESOURCE_VIEW_DESC *d, ID3D10ShaderResourceView **out)
 {
-    if (d && r && bc_kind(d->Format) && d->ViewDimension == D3D10_SRV_DIMENSION_TEXTURE2D && g_hdDone) {
-        D3D10_RESOURCE_DIMENSION dim; ID3D10Resource_GetType(r, &dim);
-        if (dim == D3D10_RESOURCE_DIMENSION_TEXTURE2D) {
-            D3D10_TEXTURE2D_DESC t; ID3D10Texture2D_GetDesc((ID3D10Texture2D *)r, &t);
-            if (bc_kind(t.Format) && bc_kind(t.Format) != bc_kind(d->Format)) {
-                D3D10_SHADER_RESOURCE_VIEW_DESC v = *d; int s = (d->Format - 70) % 3;
-                v.Format = (DXGI_FORMAT)(70 + (t.Format - 70) / 3 * 3 + (s ? s : 1));
-                return o_CreateSRV(dev, r, &v, out);
-            }
-        }
-    }
-    return o_CreateSRV(dev, r, d, out);
+    D3D10_SHADER_RESOURCE_VIEW_DESC v; DXGI_FORMAT f; const D3D10_SHADER_RESOURCE_VIEW_DESC *use = d;
+    if (d && srv_format(r, d->Format, (int)d->ViewDimension, &f)) { v = *d; v.Format = f; use = &v; InterlockedIncrement(&g_srvFixed); }
+    HRESULT hr = o_CreateSRV(dev, r, use, out);
+    if (FAILED(hr) && d && out && srv_can_rescue(r, d->Format, hr)) hr = o_CreateSRV(dev, r, NULL, out);
+    return hr;
+}
+/* v4.48: with a Direct3D 10.1 device - always the case on DXVK - the game makes its views through this one instead */
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateSRV1)(ID3D10Device1 *, ID3D10Resource *, const D3D10_SHADER_RESOURCE_VIEW_DESC1 *, ID3D10ShaderResourceView1 **);
+static PFN_CreateSRV1 o_CreateSRV1;
+static HRESULT STDMETHODCALLTYPE h_CreateSRV1(ID3D10Device1 *dev, ID3D10Resource *r, const D3D10_SHADER_RESOURCE_VIEW_DESC1 *d, ID3D10ShaderResourceView1 **out)
+{
+    D3D10_SHADER_RESOURCE_VIEW_DESC1 v; DXGI_FORMAT f; const D3D10_SHADER_RESOURCE_VIEW_DESC1 *use = d;
+    if (d && srv_format(r, d->Format, (int)d->ViewDimension, &f)) { v = *d; v.Format = f; use = &v; InterlockedIncrement(&g_srvFixed); }
+    HRESULT hr = o_CreateSRV1(dev, r, use, out);
+    if (FAILED(hr) && d && out && srv_can_rescue(r, d->Format, hr)) hr = o_CreateSRV1(dev, r, NULL, out);
+    return hr;
 }
 /* the driver's own count of this process's video memory, once a second */
 static void vram_poll(ID3D10Device *dev)
