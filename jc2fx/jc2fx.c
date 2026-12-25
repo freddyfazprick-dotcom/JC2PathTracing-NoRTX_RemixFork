@@ -30,6 +30,7 @@
 #include <math.h>
 #include "jc2fx_effects.h"
 #include "camlink.h"
+#include "lens.h"
 #include "jc2fx_effects_v448.h"
 
 /* ================================================================== logging & config */
@@ -39,7 +40,7 @@ static LARGE_INTEGER g_t0;           /* v4.26: process start-up time (JC2FX load
 static struct {
     int mode, gi, refl, depth, debug;
     float sharpen, vignette, giStrength, aoStrength, rayLength, thickness, reflStrength, nearPlane, fov, temporalMax;
-    float skyLight, sunAir, vibrance, leafGlow, film, giColour;
+    float skyLight, sunAir, vibrance, leafGlow, film, giColour, wetGround, motion, nearBlur, ghosts;
     float visibility, aerial, glare, adapt, night, chroma, shafts, contact;
     int aa, deband, camLink, taa;
     int depthFallback;
@@ -89,6 +90,10 @@ static void load_config(void)
     cfg.leafGlow = ini_float(ini, "LeafGlow", "1.0");
     cfg.film = ini_float(ini, "FilmLook", "0.7");
     cfg.giColour = ini_float(ini, "GIColour", "0.75");
+    cfg.wetGround = ini_float(ini, "WetGround", "1.0");
+    cfg.motion = ini_float(ini, "MotionBlur", "0");
+    cfg.nearBlur = ini_float(ini, "SightBlur", "1.0");
+    cfg.ghosts = ini_float(ini, "LensGhosts", "0.5");
     cfg.glare = ini_float(ini, "EyeGlare", "0.5");
     cfg.adapt = ini_float(ini, "EyeAdaptation", "0.0");      /* the engine adapts already (v11): no double adaptation */
     cfg.night = ini_float(ini, "NightVision", "0.35");
@@ -829,6 +834,10 @@ static void STDMETHODCALLTYPE h_PSSetCB_B(ID3D10Device *dev, UINT start, UINT n,
 typedef struct { unsigned version, flags; float timeOfDay, timeSpeed; int day, month, hoursPerDay; float skyPhase, skyDir[3]; unsigned reads; } JC2State;
 typedef unsigned (*PFN_GetState)(JC2State *, unsigned);
 static PFN_GetState g_getState;
+/* The silencer on Rico's gun (jc2mod/src/gear.rs Jc2Tube: a flag, two points, the radius; z points backwards) and the weather. */
+static unsigned (*g_getSilencer)(void *);
+static unsigned (*g_getRain)(void);
+static float g_rainTest;                               /* console: "set rain 1" */
 /* v4.42: JC2Mod 1.0 - its plugins get a call every frame, and its safe mode turns JC2FX's effects off */
 typedef void (*PFN_OnFrame)(float);
 static PFN_OnFrame g_onFrame;
@@ -1234,14 +1243,15 @@ typedef HRESULT (WINAPI *PFN_MaskEnableAll)(D3D10_STATE_BLOCK_MASK *);
 typedef struct { ID3D10Texture2D *tex; ID3D10RenderTargetView *rtv; ID3D10ShaderResourceView *srv; UINT w, h; } RT;
 enum { RT_DEPTH, RT_ND, RT_RAD, RT_GIRAW, RT_REFLRAW, RT_ACCGI, RT_ACCREFL, RT_META, RT_HISTGI, RT_HISTREFL, RT_PREVMETA, RT_DENA, RT_DENB,
        RT_BENTRAW, RT_ACCBENT, RT_HISTBENT,   /* v4.32 GTAO bent normal: raw, accumulated, history */
-       RT_WGI, RT_WBENT,                      /* the same two with the ray tracer's light and sky added */
-       RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_LIGHT, RT_LENS, RT_COUNT };
+       RT_WGI, RT_WBENT, RT_WREFL,            /* the same two, and the reflections, with what the ray tracer adds */
+       RT_WSUN,                               /* the ray tracer's sun shadow beyond the reach of the game's own */
+       RT_HDR, RT_GLARE, RT_ADAPT0, RT_ADAPT1, RT_SHAFT, RT_LDR, RT_HIST0, RT_HIST1, RT_LIGHT, RT_LENS, RT_HDR2, RT_COUNT };
 #define RT_EFFECTS_END RT_HDR
-enum { CB_LINK = 84, CB_LOOK = 88, CB_LIGHTS = 96 };       /* effect constants, in floats: reprojection and light count, look and film, lights */
+enum { CB_LINK = 84, CB_LOOK = 88, CB_LIGHTS = 96, CB_LENS = CB_LIGHTS + 32 * 8, CB_END = CB_LENS + 16 };       /* effect constants, in floats: reprojection and light count, look and film, lights, silencer and lens */
 enum { PS_PREPARE, PS_TRACEGI, PS_TRACEREFL, PS_TEMPORAL, PS_STORE, PS_DEN1, PS_DEN2, PS_DEN3, PS_COMPOSITE, PS_TINT,
-       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_LIGHT, PS_LENS, PS_DEPTHCOPY, PS_WORLD, PS_WORLDSEE, PS_COUNT };       /* the last three are compiled apart from the others */
+       PS_PREFILTER, PS_ADAPT, PS_FINAL, PS_SHAFTS, PS_AA, PS_LIGHT, PS_LENS, PS_MOTION, PS_DEPTHCOPY, PS_WORLD, PS_WORLDSEE, PS_WORLDSUN, PS_WORLDREFL, PS_COUNT };       /* from PS_DEPTHCOPY on they are compiled apart from the others */
 static const char *k_ps_names[PS_COUNT] = { "PS_Prepare", "PS_TraceGI", "PS_TraceRefl", "PS_Temporal", "PS_Store", "PS_Den1", "PS_Den2", "PS_Den3",
-                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", "PS_Light", "PS_Lens", NULL, NULL, NULL };
+                                            "PS_Composite", "PS_Tint", "PS_Prefilter", "PS_Adapt", "PS_Final", "PS_Shafts", "PS_AA", "PS_Light", "PS_Lens", "PS_Motion", NULL, NULL, NULL, NULL, NULL };
 
 static const char k_depthcopy_src[] =
     "Texture2D<float> d : register(t0);\n"
@@ -1446,7 +1456,7 @@ static BOOL fx_init(IDXGISwapChain *sc)
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_POINT; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sPoint);
     sd.Filter = D3D10_FILTER_MIN_MAG_MIP_LINEAR; ID3D10Device_CreateSamplerState(fx.dev, &sd, &fx.sLinear);
     D3D10_BUFFER_DESC bd; memset(&bd, 0, sizeof bd);
-    bd.ByteWidth = (CB_LIGHTS + 32 * 8) * 4; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
+    bd.ByteWidth = CB_END * 4; bd.Usage = D3D10_USAGE_DYNAMIC; bd.BindFlags = D3D10_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE;
     D3D10_RASTERIZER_DESC rd; memset(&rd, 0, sizeof rd); rd.FillMode = D3D10_FILL_SOLID; rd.CullMode = D3D10_CULL_NONE; rd.DepthClipEnable = TRUE;
     D3D10_DEPTH_STENCIL_DESC dd; memset(&dd, 0, sizeof dd);
     D3D10_BLEND_DESC bld; memset(&bld, 0, sizeof bld); for (int i = 0; i < 8; i++) bld.RenderTargetWriteMask[i] = D3D10_COLOR_WRITE_ENABLE_ALL;
@@ -1477,12 +1487,13 @@ static BOOL fx_init(IDXGISwapChain *sc)
         UINT hw = fx.w / 2, hh = fx.h / 2;
         BOOL ok = rt_create(&fx.rt[RT_DEPTH], fx.w, fx.h, DXGI_FORMAT_R32_FLOAT, 1) && rt_create(&fx.rt[RT_RAD], hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
         for (int i = RT_ND; ok && i < RT_EFFECTS_END; i++) if (i != RT_RAD) {
-            BOOL traced = i == RT_GIRAW || i == RT_REFLRAW || i == RT_BENTRAW || i == RT_WGI || i == RT_WBENT;       /* half the pixels, in a checkerboard */
+            BOOL traced = i == RT_GIRAW || i == RT_REFLRAW || i == RT_BENTRAW || i == RT_WGI || i == RT_WBENT || i == RT_WREFL;       /* half the pixels, in a checkerboard */
             ok = rt_create(&fx.rt[i], traced && !fx.legacy ? (hw + 1) / 2 : hw, hh, DXGI_FORMAT_R16G16B16A16_FLOAT, 1);
         }
         ok = ok && rt_create(&fx.rt[RT_LIGHT], fx.w / 8, fx.h / 8, DXGI_FORMAT_R16G16B16A16_FLOAT, 5);
         if (!ok) { logf_("effect render targets failed: GI/reflections off"); for (int i = 0; i < RT_EFFECTS_END; i++) rt_release(&fx.rt[i]); fx.effects = FALSE; }
         else { float z[4] = {0, 0, 0, 0}; for (int i = RT_ND; i < RT_EFFECTS_END; i++) ID3D10Device_ClearRenderTargetView(fx.dev, fx.rt[i].rtv, z); }
+        if (fx.effects && !fx.legacy && fx.ps[PS_MOTION] && !rt_create(&fx.rt[RT_HDR2], fx.w, fx.h, DXGI_FORMAT_R16G16B16A16_FLOAT, 1)) rt_release(&fx.rt[RT_HDR2]);      /* without it there is no motion blur */
     } else if (cfg.gi || cfg.refl) logf_("effect shaders unavailable: GI/reflections off");
     logf_("JC2FX ready: mode %d, effects %s, depth textures seen %d", cfg.mode, fx.effects ? "on" : "off", g_ndepth);
     return TRUE;
@@ -1992,6 +2003,24 @@ static int select_lights(float out[64][4])
     return k;
 }
 
+/* The camera's settings for this frame: the light outside, the rain, the gun in front of the eye (JC2Mod). v = the last 16 constants. */
+static struct { Lens set; float wet, puddles, up, sights; BOOL blur; } g_lens;
+static void lens_frame(float *v, float dt, BOOL live, BOOL cl)
+{
+    float s[8] = { 0 }; BOOL tube = live && cl && g_getSilencer && g_getSilencer(s) == 1; memset(v, 0, 16 * sizeof *v);
+    unsigned on; memcpy(&on, s, 4); if (tube && on) { v[0] = s[1]; v[1] = s[2]; v[2] = -s[3]; v[3] = s[7]; v[4] = s[4]; v[5] = s[5]; v[6] = -s[6]; v[7] = 1.0f; }
+    if (dt > 0.25f) dt = 0.25f;
+    lens_wet(&g_lens.wet, &g_lens.puddles, g_rainTest > 0.5f || (g_getRain && g_getRain()), dt);
+    v[8] = live && cl ? g_lens.wet * cfg.wetGround : 0.0f; if (v[8] > 1.0f) v[8] = 1.0f;
+    v[9] = g_lens.puddles; v[10] = (float)wt_sun_ok();
+    if (cl && cam.sunValid) g_lens.up = cam.sun[1];
+    g_lens.set = lens_for(g_lens.up);
+    float aim = cl && cam.nearZ < 0.2f ? 1.0f : 0.0f; g_lens.sights += (aim - g_lens.sights) * (dt * 12.0f < 1.0f ? dt * 12.0f : 1.0f);      /* JC2Mod brings the near plane in while the eye is behind the sights */
+    float open = lens_open(&g_lens.set, dt) * cfg.motion, near_ = g_lens.sights > 0.05f ? g_lens.sights * cfg.nearBlur * lens_near(&g_lens.set, cam.tanHalf, (float)fx.h) : 0.0f;
+    if (!(cl && cam.prevValid) || lens_moved(cam.prevVP, (const float (*)[3])cam.axis, cam.campos, cam.tanHalf, cam.aspect, (float)fx.w, (float)fx.h) * open < 1.0f) open = 0.0f;
+    v[12] = open; v[13] = near_; v[14] = cfg.ghosts; g_lens.blur = live && (open > 0.0f || near_ > 0.0f);
+}
+
 static void fx_render_inner(IDXGISwapChain *sc)
 {
     if (cfg.mode == 0 || fx.failed) return;
@@ -2088,6 +2117,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
             float look[8] = { cfg.skyLight * day, cfg.sunAir, cfg.vibrance, up, cfg.leafGlow, cfg.film, cfg.giColour, 0.0f };
             memcpy(p + CB_LINK, lt, sizeof lt); memcpy(p + CB_LOOK, look, sizeof look);
             memcpy(p + (fx.legacy ? CB_LOOK : CB_LIGHTS), lights, sizeof lights);
+            if (!fx.legacy) lens_frame(p + CB_LENS, dt, live, cl);
             memcpy(g_lastCB + CB_LINK, lt, sizeof lt); memcpy(g_lastCB + CB_LOOK, look, sizeof look);
         }
         ID3D10Buffer_Unmap(fx.cb); memcpy(g_lastCB, v, sizeof v);
@@ -2108,9 +2138,9 @@ static void fx_render_inner(IDXGISwapChain *sc)
         UINT tw = fx.legacy ? hw : (hw + 1) / 2;
         if (cfg.gi) run_pass(PS_TRACEGI, 2, og, tw, hh, 2, s2);
         if (cfg.refl && g_raysNow > 0.5f) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, tw, hh, 2, s2);
-        BOOL world = cfg.gi && wt_trace(); int giRaw = world ? RT_WGI : RT_GIRAW, bentRaw = world ? RT_WBENT : RT_BENTRAW;
+        BOOL world = cfg.gi && wt_trace(); int refl = world && wt_reflect() ? RT_WREFL : RT_REFLRAW; int giRaw = world ? RT_WGI : RT_GIRAW, bentRaw = world ? RT_WBENT : RT_BENTRAW;
         ID3D10RenderTargetView *o4[4] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv, r[RT_ACCBENT].rtv };
-        ID3D10ShaderResourceView *s10[10] = { r[giRaw].srv, r[RT_REFLRAW].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
+        ID3D10ShaderResourceView *s10[10] = { r[giRaw].srv, r[refl].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
                                               NULL, r[bentRaw].srv, r[RT_HISTBENT].srv };   /* t7 is the colour LUT slot */
         run_pass(PS_TEMPORAL, 4, o4, hw, hh, 10, s10);
         if (fx.legacy) {
@@ -2131,9 +2161,13 @@ static void fx_render_inner(IDXGISwapChain *sc)
             ID3D10Device_OMSetRenderTargets(fx.dev, 0, NULL, NULL);
             ID3D10Device_GenerateMips(fx.dev, r[RT_LIGHT].srv);
         }
-        ID3D10ShaderResourceView *c9[9] = { fx.sceneSRV, r[gi].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv, r[RT_ACCBENT].srv,
-                                            r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv, NULL, r[RT_LIGHT].srv };      /* last frame's adaptation holds the sky colour */
-        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 9, c9);
+        ID3D10ShaderResourceView *c10[10] = { fx.sceneSRV, r[gi].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv, r[RT_ACCBENT].srv,
+                                            r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv, NULL, r[RT_LIGHT].srv, world && wt_sun_ok() ? r[RT_WSUN].srv : NULL };      /* last frame's adaptation holds the sky colour */
+        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 10, c10);
+        if (g_lens.blur && !fx.legacy && r[RT_HDR2].rtv) {
+            ID3D10ShaderResourceView *m4[4] = { r[RT_HDR].srv, NULL, NULL, r[RT_DEPTH].srv };
+            run_pass(PS_MOTION, 1, &r[RT_HDR2].rtv, fx.w, fx.h, 4, m4); RT t = r[RT_HDR]; r[RT_HDR] = r[RT_HDR2]; r[RT_HDR2] = t;
+        }
         if (!fx.legacy) {                                            /* this frame's result becomes the history: swap instead of copying */
             static const int pair[4][2] = { { RT_ACCGI, RT_HISTGI }, { RT_ACCREFL, RT_HISTREFL }, { RT_META, RT_PREVMETA }, { RT_ACCBENT, RT_HISTBENT } };
             for (int i = 0; i < 4; i++) { RT t = r[pair[i][0]]; r[pair[i][0]] = r[pair[i][1]]; r[pair[i][1]] = t; }
@@ -2659,6 +2693,8 @@ static void load_jc2mod(void)
     g_modConsole = (unsigned (*)(const char *, char *, unsigned))(void *)GetProcAddress(m, "jc2mod_console");
     g_aimAt = (void (*)(unsigned))(void *)GetProcAddress(m, "jc2mod_aim_at");
     g_setTyping = (void (*)(unsigned))(void *)GetProcAddress(m, "jc2mod_set_typing");
+    g_getSilencer = (unsigned (*)(void *))(void *)GetProcAddress(m, "jc2mod_get_silencer");
+    g_getRain = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_rain");
     g_getUi = (unsigned (*)(OvDraw *, unsigned))(void *)GetProcAddress(m, "jc2mod_get_ui");
     g_uiOpen = (unsigned (*)(void))(void *)GetProcAddress(m, "jc2mod_ui_open");
     g_setVars = (void (*)(const void *, unsigned, void (*)(const char *)))(void *)GetProcAddress(m, "jc2mod_set_vars");
@@ -2795,7 +2831,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.53 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.54 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

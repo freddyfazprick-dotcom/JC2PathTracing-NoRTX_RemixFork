@@ -30,7 +30,7 @@ static struct {
     WtSlot slot[WT_RING]; int cur, n, verts;         /* what this frame has recorded; cur < 0: no slot is free */
     WtDraw d[WT_DRAWS];
     unsigned idx, from, next; unsigned long long newShader; double sweepStart; volatile float sweep;
-    HANDLE thread, wake, done; volatile LONG hand, stop, idle, compiled; ID3DBlob *code[2];
+    HANDLE thread, wake, done; volatile LONG hand, stop, idle, compiled; ID3DBlob *code[4];
     float root, day; int topNodes; SrtWorld w; double workMs;
 } wt = { .sweep = 2.0f };
 
@@ -44,10 +44,10 @@ static void wt_compile(void)
     PFN_D3DCompile compile = dc ? (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile") : NULL; size_t a = cut ? (size_t)(cut - k_fx_src) : 0, b = sizeof k_world_src;
     char *src = compile && cut ? (char *)malloc(a + b) : NULL; BOOL ok = src != NULL; double t0 = wt_now();
     if (src) { memcpy(src, k_fx_src, a); memcpy(src + a, k_world_src, b); }
-    static const char *entry[2] = { "PS_World", "PS_WorldSee" };
-    for (int i = 0; ok && i < 2; i++) {
+    static const char *entry[4] = { "PS_World", "PS_WorldSee", "PS_WorldSun", "PS_WorldRefl" };       /* the last two can be missing */
+    for (int i = 0; ok && i < 4; i++) {
         ID3DBlob *err = NULL;
-        if (FAILED(compile(src, a + b - 1, "world", NULL, NULL, entry[i], "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &wt.code[i], &err))) { logf_("ray tracer: %s does not compile: %s", entry[i], err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?"); wt.code[i] = NULL; ok = FALSE; }
+        if (FAILED(compile(src, a + b - 1, "world", NULL, NULL, entry[i], "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &wt.code[i], &err))) { logf_("ray tracer: %s does not compile: %s", entry[i], err ? (char *)ID3D10Blob_GetBufferPointer(err) : "?"); wt.code[i] = NULL; if (i < 2) ok = FALSE; }
         if (err) ID3D10Blob_Release(err);
     }
     free(src); if (ok) logf_("ray tracer: shaders compiled in the background in %.2f s", wt_now() - t0);
@@ -176,7 +176,7 @@ static void wt_frame(BOOL live)
     if (!wt.so) {
         if (!live) return;
         InterlockedExchange(&wt.stop, 0);
-        for (int i = 0; i < 2; i++) if (!fx.ps[PS_WORLD + i]) ID3D10Device_CreatePixelShader(fx.dev, ID3D10Blob_GetBufferPointer(wt.code[i]), ID3D10Blob_GetBufferSize(wt.code[i]), &fx.ps[PS_WORLD + i]);
+        for (int i = 0; i < 4; i++) if (!fx.ps[PS_WORLD + i] && wt.code[i]) ID3D10Device_CreatePixelShader(fx.dev, ID3D10Blob_GetBufferPointer(wt.code[i]), ID3D10Blob_GetBufferSize(wt.code[i]), &fx.ps[PS_WORLD + i]);
         if (!fx.ps[PS_WORLD] || !fx.ps[PS_WORLDSEE] || !wt_create()) { logf_("ray tracer: its GPU resources could not be created, it stays off"); wt_release(); wt.failed = TRUE; return; }
         wt.cur = -1; wt.n = wt.verts = 0; wt.idx = wt.from = wt.next = 0; wt.sweepStart = wt_now(); wt.topNodes = 0; g_wtOn = TRUE;
         logf_("ray tracer: running in software, room for %d triangles within %.0f m", SRT_TRIS, SRT_REACH);
@@ -207,6 +207,8 @@ static void wt_frame(BOOL live)
     }
     if (DIAG_FRAME(fx.frames)) logf_("ray tracer: %d meshes, %d triangles in the world (%d found no room), a round over all draws takes %.1f s, the worker's last step %.1f ms", wt.w.nlive, wt.w.ntri, wt.w.full, wt.sweep, wt.workMs);
 }
+/* Whether this frame gets a traced sun shadow (the constants are written before the passes run). */
+static BOOL wt_sun_ok(void) { return g_wtOn && wt.ready && cfg.gi && cfg.farShadows > 0.0f && g_raysNow >= 1.0f && fx.ps[PS_WORLDSUN] && cam.valid && cam.frame == g_frameNo + 1 && cam.sunValid && cam.sun[1] > 0.02f; }
 /* Traces, between the screen-space GI and the temporal filter. TRUE: RT_WGI and RT_WBENT are to be used from here on. */
 static BOOL wt_trace(void)
 {
@@ -223,6 +225,14 @@ static BOOL wt_trace(void)
     float c[8] = { wt.root, wt.day, 0.7f * cfg.world, cfg.world < 1.0f ? cfg.world : 1.0f, 120.0f, g_raysNow > 2.5f ? 2.0f : 1.0f, 0.12f, 0.0f }; memcpy(p, c, sizeof c); ID3D10Buffer_Unmap(wt.cb);
     ID3D10ShaderResourceView *b[3] = { wt.nodeV, wt.triV, wt.radV }, *none[3] = { 0 }; ID3D10RenderTargetView *o[2] = { r[RT_WGI].rtv, r[RT_WBENT].rtv };
     ID3D10Device_PSSetConstantBuffers(fx.dev, 1, 1, &wt.cb); ID3D10Device_PSSetShaderResources(fx.dev, 10, 3, b);
-    run_pass(PS_WORLD, 2, o, (fx.w / 2 + 1) / 2, fx.h / 2, 4, s4); ID3D10Device_PSSetShaderResources(fx.dev, 10, 3, none);
+    run_pass(PS_WORLD, 2, o, (fx.w / 2 + 1) / 2, fx.h / 2, 4, s4);
+    if (wt_sun_ok()) run_pass(PS_WORLDSUN, 1, &r[RT_WSUN].rtv, fx.w / 2, fx.h / 2, 1, s4);
+    if (cfg.refl && fx.ps[PS_WORLDREFL]) {
+        ID3D10ShaderResourceView *q[4] = { r[RT_ND].srv, r[RT_RAD].srv, r[RT_REFLRAW].srv, r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv };
+        run_pass(PS_WORLDREFL, 1, &r[RT_WREFL].rtv, (fx.w / 2 + 1) / 2, fx.h / 2, 4, q);
+    }
+    ID3D10Device_PSSetShaderResources(fx.dev, 10, 3, none);
     return TRUE;
 }
+/* After wt_trace: whether RT_WREFL replaces the screen-space reflections. */
+static BOOL wt_reflect(void) { return cfg.refl && fx.ps[PS_WORLDREFL] != NULL; }

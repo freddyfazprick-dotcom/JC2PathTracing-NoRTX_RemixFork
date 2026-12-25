@@ -32,6 +32,8 @@ jobs:
       run: |
         python3 -m ziglang cc -target x86-linux-musl -static -O1 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover -o /tmp/camlink_test tests/camlink_test.c
         /tmp/camlink_test
+        python3 -m ziglang cc -target x86-linux-musl -static -O1 -Wall -Wextra -Werror -Wno-format-extra-args -fsanitize=undefined -fno-sanitize-recover -o /tmp/lens_test tests/lens_test.c
+        /tmp/lens_test
         python3 -m ziglang cc -target x86-linux-musl -static -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover -o /tmp/overlay_test tests/overlay_test.c
         /tmp/overlay_test /tmp
         python3 -m ziglang cc -target x86-linux-musl -static -O2 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover -o /tmp/softrt_test tests/softrt_test.c

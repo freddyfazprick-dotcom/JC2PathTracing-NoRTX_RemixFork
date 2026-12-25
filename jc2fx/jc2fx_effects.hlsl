@@ -25,6 +25,10 @@ cbuffer P : register(b0)
     float4 g_film;                // x = light through leaves, y = film response, z = colour of the bounce light, w unused
     float4 g_lpos[32];            // v4.43: the game's own lights (JC2Mod): view-space position, w = radius (m)
     float4 g_lcol[32];            //        linear colour
+    float4 g_tube0;               // the silencer on Rico's gun (JC2Mod): middle of its back end in view space, radius (m)
+    float4 g_tube1;               // middle of its front end, w = 1 when there is one
+    float4 g_wet;                 // x = how wet the ground is, y = how far puddles have filled, z = the traced sun shadow is valid, w unused
+    float4 g_camera;              // x = share of the frame the shutter is open, y = blur of what is close to the eye (pixels), z = lens ghosts, w unused
 };
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
@@ -119,6 +123,7 @@ float SkyDepth() { return g_cam.z / 25000.0; }                // raw depth of 25
 bool IsSky(float z) { return z >= g_cam.w * 0.999; }
 float3 ViewToWorld(float3 v) { return float3(g_ax0.w, g_ax1.w, g_ax2.w) + v.x * g_ax0.xyz + v.y * g_ax1.xyz + v.z * g_ax2.xyz; }
 float3 ViewDirToWorld(float3 v) { return v.x * g_ax0.xyz + v.y * g_ax1.xyz + v.z * g_ax2.xyz; }
+float UpOf(float3 n) { return g_sunCol.w > 0.5 ? n.x * g_ax0.y + n.y * g_ax1.y + n.z * g_ax2.y : n.y; }   // how far a view-space normal points up in the world
 float2 TanHalf() { return float2(g_cam.x * g_cam.y, g_cam.x); }
 float3 UVToView(float2 uv, float z) { float2 n = uv * 2.0 - 1.0; n.y = -n.y; return float3(n * TanHalf(), 1.0) * z; }
 float2 ViewToUV(float3 p) { float2 n = p.xy / (p.z * TanHalf()); return float2(n.x, -n.y) * 0.5 + 0.5; }
@@ -372,10 +377,10 @@ float4 PS_TraceRefl(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
     float4 nd = t0.SampleLevel(sPoint, uv, 0);
     if (IsSky(nd.w) || EffectFade(nd.w) <= 0.0 || nd.w > 400.0) return 0;
     float3 p = UVToView(uv, nd.w), v = normalize(p), r3 = Rand3(vpos.xy, 7u);
-    float3 dir = reflect(v, GGXNormal(nd.xyz, r3.xy, 0.25));
+    float3 dir = reflect(v, GGXNormal(nd.xyz, r3.xy, lerp(0.25, 0.1, g_wet.x)));
     if (dot(dir, nd.xyz) <= 0.0) dir = reflect(v, nd.xyz);
     float2 huv; float ht;
-    if (March(p + nd.xyz * (0.03 + nd.w * 0.002), dir, 80.0 * (1.0 + nd.w * 0.02), 20, r3.z, g_gi.w * 2.0, true, huv, ht))
+    if (March(p + nd.xyz * (0.03 + nd.w * 0.002), dir, 80.0 * (1.0 + nd.w * 0.02), g_wet.x > 0.0 ? 32 : 20, r3.z, g_gi.w * 2.0, true, huv, ht))
     {
         float2 edge = saturate(min(huv, 1.0 - huv) * 12.0);
         return float4(t1.SampleLevel(sLinear, huv, 0.25 * saturate(ht / 20.0) * 4.0).rgb, edge.x * edge.y);
@@ -427,7 +432,7 @@ void PS_Temporal_body(float4 vpos, float2 uv, out float4 oGI, out float4 oRefl, 
     if (g_fx.x < 2.0) len = 1.0;
     float a = len > 1.5 ? (traced ? 1.0 : 0.5) / len : 1.0;      // a filled-in sample is worth half a traced one
     oGI = lerp(clamp(t3.SampleLevel(sLinear, puv, 0), m1 - sg * 2.5, m1 + sg * 2.5), cur, a);
-    oRefl = lerp(clamp(t4.SampleLevel(sLinear, puv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, 0.15));
+    oRefl = lerp(clamp(t4.SampleLevel(sLinear, puv, 0), r1 - sgr * 2.5, r1 + sgr * 2.5), curR, max(a, lerp(0.15, 0.06, g_wet.x)));
     oMeta = float4(z, l, len, 0);
     float4 hb = t9.SampleLevel(sLinear, puv, 0);
     oBent = dot(hb.xyz, hb.xyz) > 0.25 ? lerp(hb, curB, a) : curB;   // no history yet: take this frame
@@ -481,7 +486,7 @@ float4 PS_Light(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 }
 
 // ---------------------------------------------------------------- 6. composite (full res): t0 = scene, t1 = GI (denoised), t2 = refl, t3 = ND, t4 = depth, t5 = bent normal,
-//                                                                  t6 = last frame's adaptation, t8 = local light level
+//                                                                  t6 = last frame's adaptation, t8 = local light level, t9 = traced sun shadow
 float4 Upsample(Texture2D src, float2 uv, float z)
 {
     float2 pos = uv * g_half.xy - 0.5, base = floor(pos), f = pos - base;
@@ -540,7 +545,42 @@ float SkySeen(float2 uv, float z)
     return saturate(sum / wsum);
 }
 
-float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+// A smooth random surface over the ground, 0 to 1, the same in every frame: where puddles stand.
+float GroundNoise(float2 p)
+{
+    float2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f); uint2 q = uint2(int2(i) + 65536);
+    float a = Hash(q.x * 73856093u ^ q.y * 19349663u), b = Hash((q.x + 1u) * 73856093u ^ q.y * 19349663u);
+    float c = Hash(q.x * 73856093u ^ (q.y + 1u) * 19349663u), d = Hash((q.x + 1u) * 73856093u ^ (q.y + 1u) * 19349663u);
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// The silencer: a capped cylinder drawn into the picture by one ray per pixel, hidden by whatever the game drew in front of it.
+// It is dark steel. Its light is the light level around the pixel, so it is as bright as the hand that holds the gun.
+// rgb = its light, a = how much of the pixel it covers.
+float4 Silencer(float2 uv, float sceneZ)
+{
+    float3 d = UVToView(uv, 1.0), A = g_tube0.xyz, B = g_tube1.xyz, ax = B - A; float len = length(ax), r = g_tube0.w; ax /= max(len, 1e-4);
+    float3 dp = d - ax * dot(d, ax), op = -A + ax * dot(A, ax); float a = max(dot(dp, dp), 1e-9), b = dot(dp, op), miss = dot(op, op) - b * b / a;
+    float mid = max((A.z + B.z) * 0.5, 0.05), pix = 2.0 * g_cam.x * g_screen.w * mid;         // the size of a pixel at the silencer
+    float cover = saturate((r - sqrt(max(miss, 0.0))) / pix + 0.5); if (cover <= 0.0) return 0;
+    float t = (-b - sqrt(max(r * r - miss, 0.0) * a)) / a, h = dot(d * t - A, ax); float3 n; float cap = 0;
+    if (h >= 0.0 && h <= len) n = normalize(d * t - A - ax * h);
+    else
+    {   // past an end: the ray may still enter through the flat face
+        float dn = dot(d, ax); float3 e = h < 0.0 ? A : B; if (abs(dn) < 1e-5) return 0;
+        t = dot(e, ax) / dn; float off = length(d * t - e); cover *= saturate((r - off) / pix + 0.5); n = h < 0.0 ? -ax : ax;
+        if (dot(n, d) > 0.0) return 0;
+        cap = h < 0.0 ? 0.0 : 1.0 - smoothstep(0.3, 0.36, off / r);                             // the hole the bullet leaves through
+    }
+    if (t <= 0.0 || cover <= 0.0 || t > sceneZ + 0.004) return 0;
+    float2 s = t8.SampleLevel(sLinear, uv, 1.0).rg + t8.SampleLevel(sLinear, uv, 3.0).rg; float around = s.g > 1e-3 ? exp(s.r / s.g) : 0.18;
+    float3 v = normalize(d), l = g_sun.w > 0.5 ? g_sun.xyz : normalize(float3(0.2, 1.0, -0.3)); float ndh = saturate(dot(n, normalize(l - v)));
+    float ring = 1.0 - 0.45 * smoothstep(0.86, 0.95, abs(frac(h / 0.03) * 2.0 - 1.0)) * (1.0 - step(abs(h - len * 0.5), len * 0.32));   // knurling near both ends
+    float light = 0.055 * (0.45 + 0.55 * saturate(UpOf(n) * 0.5 + 0.5) + 0.8 * saturate(dot(n, l))) * ring + 0.25 * pow(ndh, 40.0) * saturate(dot(n, l) * 4.0) + 0.09 * pow(1.0 - saturate(-dot(n, v)), 4.0);
+    return float4(float3(0.95, 0.98, 1.04) * (light * (1.0 - 0.9 * cap) * around / 0.18), cover);
+}
+
+float4 Lit(float4 vpos, float2 uv)
 {
     float2 px = g_screen.zw;
     float3 c = t0.SampleLevel(sPoint, uv, 0).rgb;
@@ -611,6 +651,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
             float ndl = dot(nn, g_sun.xyz);
             if (ndl > 0.0)
             {
+                float hidden = g_wet.z > 0.5 ? 1.0 - Upsample(t9, uv, z).x : 0.0;   // by buildings and hills, in the picture or not
                 float3 p0 = UVToView(uv, z) + nn * (0.5 + z * 0.004);
                 float len = min(z * 0.3, 400.0), occ = 0;
                 float jit = Rand3(vpos.xy, 13u).x;
@@ -625,6 +666,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                     // in front of the ray, but not so far in front that it is a separate object behind which the ray passes
                     if (dz > 0.5 + q.z * 0.004 && dz < 20.0 + q.z * 0.05) { occ = 1.0; break; }
                 }
+                occ = max(occ, hidden);
                 float fadeIn = smoothstep(70.0, 160.0, z) * (1.0 - smoothstep(1000.0, 1500.0, z));
                 if (dbg == 13) return DBG((1.0 - occ * fadeIn).xxx);
                 hdr *= 1.0 - occ * fadeIn * g_fx4.w * sunlit * saturate(ndl * 3.0) * 0.55;
@@ -634,14 +676,36 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
         if (dbg == 15) return DBG(skySeen.xxx);
         if (g_look.x > 0.0) hdr = Skylight(hdr, uv, aoS, sky, g_look.x * lerp(0.25, 1.0, skySeen));
         if (g_film.x > 0.0 && g_sun.w > 0.5 && z > 2.0 && z < 600.0) hdr = LeafGlow(hdr, normalize(UVToView(uv, 1.0)), sunlit, aoS);
+        // Rain. Water fills the pores of a surface, which makes it darker and richer in colour, and lies on level ground as puddles.
+        // It falls only where the sky is open, so the ground under a roof stays dry.
+        float wet = 0, level = 0, puddle = 0;
+        if (g_wet.x > 0.0)
+        {
+            float up = UpOf(t3.SampleLevel(sPoint, uv, 0).xyz);
+            wet = g_wet.x * smoothstep(0.2, 0.55, skySeen) * smoothstep(0.0, 0.6, up) * (1.0 - smoothstep(250.0, 700.0, z)); level = wet * smoothstep(0.7, 0.96, up);
+            float2 at = ViewToWorld(UVToView(uv, z)).xz; float deep = GroundNoise(at * 0.45) * 0.65 + GroundNoise(at * 1.7) * 0.35;
+            puddle = level * smoothstep(0.93, 0.985, up) * smoothstep(0.74 - 0.33 * g_wet.y, 0.94 - 0.33 * g_wet.y, deep) * (1.0 - smoothstep(60.0, 120.0, z));
+            float lw = Luma(hdr); hdr = lerp(hdr, max(lerp(lw.xxx, hdr, 1.12), 0.0) * 0.66, wet * 0.8); hdr *= 1.0 - 0.3 * puddle;
+        }
         if (g_fx2.y > 0.5)
         {
             float4 rf = Upsample(t2, uv, z);
+            if (level > 0.02)
+            {   // a mirror shows every ray that went astray: average over the neighbours on the same surface
+                float4 sum = rf * 2.0; float wsum = 2.0;
+                [loop] for (int i = 0; i < 10; i++)
+                {
+                    float an = float(i) * 2.3999632, ra = 0.8 + float(i) * 0.33; float2 q = uv + float2(cos(an), sin(an) * 1.4) * ra * g_half.zw;
+                    float w = exp(-abs(t3.SampleLevel(sPoint, q, 0).w - z) / (z * 0.04 + 1e-3)); sum += t2.SampleLevel(sLinear, q, 0) * w; wsum += w;
+                }
+                rf = lerp(rf, sum / wsum, saturate(level * 4.0));
+            }
             if (dbg == 5) return DBG(ToGamma(TM(rf.rgb)) * rf.a);
             float3 nn = t3.SampleLevel(sPoint, uv, 0).xyz, v = normalize(UVToView(uv, z));
             float NoV = saturate(dot(-v, nn)), F = 0.04 + 0.96 * pow(1.0 - NoV, 5.0);
-            float share = F * rf.a * g_fx.y * smoothstep(0.3, 0.85, nn.y) * fade;
-            if (dbg != 12 && share < 0.002) return float4(hdr, 1);    // nothing to reflect here, which is most of the screen
+            float share = F * rf.a * g_fx.y * smoothstep(0.3, 0.85, UpOf(nn)) * fade;
+            float water = (0.02 + 0.98 * pow(1.0 - NoV, 5.0)) * rf.a * level * lerp(0.45, 1.0, puddle) * fade * saturate(g_fx.y * 6.7);
+            if (dbg != 12 && share < 0.002 && water < 0.002) return float4(hdr, 1);    // nothing to reflect here, which is most of the screen
             // glossiness from the surface itself: fine texture detail (grass, gravel, rough concrete) = rough, reflects
             // almost nothing; smooth surfaces (wet asphalt, water, paint, glass) = glossy
             // v4.35: detail is measured at two scales (1.5 and 4 px), and against a brightness floor of 0.2 instead of 0.1:
@@ -657,7 +721,7 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
             float gloss = (1.0 - smoothstep(0.0004, 0.004, var / 4.0 / norm)) * (1.0 - smoothstep(0.001, 0.01, var2 / 4.0 / norm));
             gloss *= gloss;                                       // reflections fade in only on clearly smooth surfaces
             // firefly limit: a reflection sample far brighter than the surface it lands on is noise, not a mirror image
-            float rfL = Luma(rf.rgb), lim = max(Luma(hdr), 0.05) * 4.0;
+            float rfL = Luma(rf.rgb), lim = max(Luma(hdr), 0.05) * lerp(4.0, 24.0, level);
             if (rfL > lim) rf.rgb *= lim / rfL;
             // specular occlusion (Lagarde & de Rousiers 2014): a reflection cannot be brighter than the share of the
             // surrounding hemisphere that is open, so creases, corners and the ground under objects stop mirroring
@@ -681,11 +745,59 @@ float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Targe
                 if (dbg == 12) return DBG(so.xxx);
             }
             so = lerp(1.0, so, g_fx4.y);
-            hdr = lerp(hdr, rf.rgb, saturate(share * gloss * so));
+            hdr = lerp(hdr, rf.rgb, saturate(max(share * gloss * so, water * lerp(so, 1.0, puddle))));
         }
         return float4(hdr, 1);
     }
     return float4(InvToneMap(ToLinear(c)), 1);
+}
+
+float4 PS_Composite(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 c = Lit(vpos, uv);
+    if (g_tube1.w > 0.5 && g_fx2.w < 0.5) { float4 s = Silencer(uv, ViewZFromDepth(t4.SampleLevel(sPoint, uv, 0).r)); c.rgb = lerp(c.rgb, s.rgb, s.a); }
+    return c;
+}
+
+// ---------------------------------------------------------------- 6b. shutter and focus (full res): t0 = HDR scene, t3 = depth
+// What a camera does while its shutter is open: the picture smears along the way it moves. The way comes from the depth and last
+// frame's camera, so it is the camera's own movement. Rico and what he drives move with the camera; they are close, and stay sharp.
+// With the eye behind a gun's sights, what is nearer than the front sight is out of focus.
+float4 PS_Motion(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float3 c = t0.SampleLevel(sPoint, uv, 0).rgb; float z = RawViewZ(t3.SampleLevel(sPoint, uv, 0).r), r = Rand3(vpos.xy, 19u).x;
+    if (g_camera.y > 0.0)
+    {
+        float3 sum = c; float wsum = 1.0;
+        [loop] for (int i = 0; i < 12; i++)
+        {
+            float ang = (float(i) + r) * 2.3999632, rad = sqrt((float(i) + 0.5) / 12.0) * 10.0; float2 q = uv + float2(cos(ang), sin(ang)) * rad * g_screen.zw;
+            float zq = RawViewZ(t3.SampleLevel(sPoint, q, 0).r), own = min(g_camera.y * max(1.0 / min(zq, z + 0.02) - 1.0 / 0.45, 0.0), 10.0);
+            if (zq > z + 0.02 && own < 0.5) own = 0.0;             // what is sharp behind does not bleed over the gun
+            float w = saturate(own - rad + 1.0); sum += t0.SampleLevel(sLinear, q, 0).rgb * w; wsum += w;
+        }
+        c = sum / wsum;
+    }
+    if (g_camera.x > 0.0 && g_lt.x > 0.5)
+    {
+        float3 wp = ViewToWorld(UVToView(uv, min(z, 20000.0))); float4 was = wp.x * g_pvp0 + wp.y * g_pvp1 + wp.z * g_pvp2 + g_pvp3;
+        if (was.w > 0.0)
+        {
+            float2 way = (uv - (was.xy / was.w * float2(0.5, -0.5) + 0.5)) * g_camera.x * smoothstep(8.0, 16.0, z);
+            float px = length(way * g_screen.xy); way *= min(1.0, 40.0 / max(px, 1e-3));       // a jump cut is not a movement
+            if (px > 1.0 && px < 600.0)
+            {
+                float3 sum = c; float wsum = 1.0;
+                [loop] for (int i = 0; i < 8; i++)
+                {
+                    float2 q = uv + way * ((float(i) + r) / 8.0 - 0.5); float w = smoothstep(8.0, 16.0, RawViewZ(t3.SampleLevel(sPoint, q, 0).r));
+                    sum += t0.SampleLevel(sLinear, q, 0).rgb * w; wsum += w;
+                }
+                c = sum / wsum;
+            }
+        }
+    }
+    return float4(c, 1);
 }
 
 // ================================================================ 7. physically based camera / eye (v3)
@@ -880,6 +992,22 @@ float HazeDensity(float3 dirW, float dist)
 }
 float HG(float cosT, float g) { return (1.0 - g * g) / (12.566 * pow(max(1.0 + g * g - 2.0 * g * cosT, 1e-3), 1.5)); }   // Henyey-Greenstein phase function
 
+// Ghosts: sunlight reflected twice between the glasses of a lens, seen as faint pictures of its aperture on the line through the middle
+// of the picture. Each coating lets another colour through.
+float3 Ghosts(float2 uv, float4 sun)
+{
+    static const float4 g[6] = { float4(-0.32, 0.055, 0.9, 0), float4(-0.62, 0.03, 1.3, 1), float4(-0.95, 0.11, 0.45, 2), float4(-1.35, 0.19, 0.28, 0), float4(0.42, 0.024, 1.2, 1), float4(0.62, 0.045, 0.7, 2) };
+    static const float3 tint[3] = { float3(0.55, 0.9, 1.0), float3(0.6, 1.0, 0.55), float3(1.0, 0.6, 0.75) };
+    float3 sum = 0; float2 s = sun.rg - 0.5;
+    [unroll] for (int i = 0; i < 6; i++)
+    {
+        float2 p = (uv - 0.5 - s * g[i].x) * float2(g_cam.y, 1.0); float2 a = abs(p);
+        float hex = max(a.x * 0.866 + a.y * 0.5, a.y) / g[i].y;                                 // six blades
+        sum += tint[int(g[i].w)] * (g[i].z * (1.0 - smoothstep(0.9, 1.0, hex)) * (0.55 + 0.45 * hex));
+    }
+    return sum * sun.b * saturate(1.25 - length(s * 2.0) * 0.5);
+}
+
 float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float3 hdr = t0.SampleLevel(sPoint, uv, 0).rgb;
@@ -931,6 +1059,11 @@ float4 PS_Final(float4 vpos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         hdr = hdr * (1.0 - k) + g * k;
         // Halation: bright light that passes through film reflects off its back and exposes it again, mostly in the red layer.
         hdr += max(g - 0.7, 0.0) * float3(1.0, 0.42, 0.16) * g_film.y * 0.05;
+    }
+    if (g_camera.z > 0.0)
+    {
+        float4 sun = t2.SampleLevel(sPoint, float2(5.0 / 6.0, 0.5), 0);
+        if (sun.b > 0.01) hdr += Ghosts(uv, sun) * g_sunCol.rgb * g_camera.z * 0.035;
     }
 
     // 3. eye adaptation: the log-average (geometric mean) luminance is steered toward a middle-grey key

@@ -31,6 +31,23 @@ Two captured frames, limited to 350 m:
 
 These counts include plants, which the running game leaves out. The frame time in the game is not measured yet.
 
+### What the rays are used for
+| Pass | Rays | Result |
+|---|---|---|
+| `PS_World` | one or two per traced pixel, 120 m | bounce light from outside the picture, share of open sky |
+| `PS_WorldSun` | one to the middle of the sun, for surfaces 60 to 330 m away | sun shadows past the reach of the game's own; no noise, so no filter |
+| `PS_WorldRefl` | one, where screen-space reflections found nothing and the surface is seen at a low angle or is wet | the world or the sky in puddles and on wet roads |
+
+`PS_WorldSun` agrees with a brute-force test over all triangles in the captured village (400 rays, no difference).
+If one of the last two shaders does not compile, only its effect is missing.
+
+## Rain and the camera in JC2FX
+- **Rain** (`g_wet`): JC2Mod reports it. Wet surfaces get darker and richer in colour, level ground fills with puddles, and the
+  share of open sky keeps the ground under roofs dry. It takes 40 s to soak the ground and 4 minutes to dry it.
+- **Camera** (`lens.h`): the sun's height gives the light on the ground in lux, and from that come aperture, shutter time, gain
+  and the size of the eye's pupil. Motion blur and the soft near end of a gun follow from them.
+- **Silencer** (`Silencer()` in `jc2fx_effects.hlsl`): one ray per pixel against a capped cylinder, at the place JC2Mod reports.
+
 ## Measured on the target GPU (GTX 1650 Ti, 4 GB)
 `rtbench` in the JC2-Graphics-Mod-Test repository: 2.7 M triangles, binary SAH BVH, D3D11 compute, median of 15 runs.
 
