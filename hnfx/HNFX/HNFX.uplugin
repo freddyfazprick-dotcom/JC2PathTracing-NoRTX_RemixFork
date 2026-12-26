@@ -1,0 +1,19 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1",
+	"FriendlyName": "HNFX",
+	"Description": "Software ray tracing for graphics cards without ray tracing hardware",
+	"Category": "Rendering",
+	"CreatedBy": "HN Alpha 1 Enhancement Project",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"Modules": [
+		{
+			"Name": "HNFX",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"WhitelistPlatforms": [ "Win64" ]
+		}
+	]
+}

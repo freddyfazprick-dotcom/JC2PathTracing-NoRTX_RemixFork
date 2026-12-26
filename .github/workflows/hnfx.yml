@@ -1,0 +1,24 @@
+name: HNFX
+
+on:
+  push:
+    paths: [ 'hnfx/**', 'jc2fx/softrt.h', 'jc2fx/camlink.h', '.github/workflows/hnfx.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hnfx:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        sparse-checkout: |
+          hnfx
+          jc2fx
+    - name: Install Zig
+      run: pip install --user ziglang==0.17.1
+    - name: Test
+      run: hnfx/tests/run.sh
