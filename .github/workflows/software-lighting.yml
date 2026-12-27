@@ -31,8 +31,7 @@ jobs:
         $artifact = (gh api "repos/$env:GH_REPO/actions/artifacts?name=remix-release&per_page=30" | ConvertFrom-Json).artifacts |
           Where-Object { $_.workflow_run.head_branch -eq 'main' -and -not $_.expired } | Select-Object -First 1
         "renderer of run $($artifact.workflow_run.id), commit $($artifact.workflow_run.head_sha)"
-        New-Item -ItemType Directory release -Force | Out-Null
-        gh run download $artifact.workflow_run.id --name remix-release --dir "$pwd\release"
+        gh run download $artifact.workflow_run.id --name remix-release --dir renderer
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     - name: Get a Vulkan driver
       shell: pwsh
@@ -57,7 +56,7 @@ jobs:
         # The driver has ray queries, so the software path must be asked for.
         "rtx.softwareRt = True", "rtx.softwareLighting.height = 180", "rtx.hideSplashMessage = True" | Set-Content rtx.conf
         $env:DXVK_LOG_PATH = "$pwd"
-        $dll = Resolve-Path ..\release\.trex\d3d9.dll
+        $dll = Resolve-Path ..\renderer\.trex\d3d9.dll
         "== fixed function pipeline"
         .\game.exe $dll game.bmp
         $code = $LASTEXITCODE
