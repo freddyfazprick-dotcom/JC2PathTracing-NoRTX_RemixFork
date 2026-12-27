@@ -108,12 +108,19 @@ static int hand_over(void)
     memcpy(h.s->pixels[at], h.buf, (size_t)i.width * i.height * 8); rl_pic_end(h.s); return 1;
 }
 
+/* Loading Remix can hang in the graphics driver. This program must not outlive the game even then, or Steam goes on showing the
+   game as running. The main loop gets two seconds to end by itself. */
+static DWORD WINAPI leave_with_the_game(void *unused)
+{
+    (void)unused; WaitForSingleObject(h.game, INFINITE); Sleep(2000); TerminateProcess(GetCurrentProcess(), 0); return 0;
+}
 static int start(const char *name, unsigned long pid)
 {
     char t[MAX_PATH]; wchar_t dll[MAX_PATH]; HANDLE map = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, name);
     h.s = map ? (RlShared *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(RlShared)) : NULL; if (!h.s) return fail("no shared memory (error %lu)", GetLastError());
     if (h.s->magic != RL_MAGIC || h.s->version != RL_VERSION || h.s->bytes != sizeof(RlShared)) { h.s = NULL; return fail("JC2FX and JC2Remix are from different updates"); }
     snprintf(t, sizeof t, "%s.wake", name); h.wake = OpenEventA(SYNCHRONIZE, FALSE, t); h.game = OpenProcess(SYNCHRONIZE, FALSE, pid); if (!h.wake || !h.game) return fail("the game cannot be reached (error %lu)", GetLastError());
+    { HANDLE t = CreateThread(NULL, 0, leave_with_the_game, NULL, 0, NULL); if (t) CloseHandle(t); }
     h.buf = (unsigned *)malloc(RL_PIXELS * 8); if (!h.buf) return fail("no memory");
     int w = (int)h.s->wantW, hh = (int)h.s->wantH; if (w < 64 || hh < 36 || (unsigned)w * (unsigned)hh > RL_PIXELS) return fail("a picture of %dx%d cannot be made", w, hh);
     WNDCLASSA wc; memset(&wc, 0, sizeof wc); wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "JC2Remix"; RegisterClassA(&wc);
