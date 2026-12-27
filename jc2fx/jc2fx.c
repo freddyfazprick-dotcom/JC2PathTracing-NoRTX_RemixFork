@@ -45,7 +45,7 @@ static struct {
     int aa, deband, camLink, taa;
     int depthFallback;
     float lutStrength, grain, lensCA;
-    int policeHud, borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, world, sunLat, sunDecl; int gtao, captureKeep, timeSun;
+    int policeHud, borderless, lockMouse, hueTM, giRays, shaderCache, vulkan; float emissiveGI, specOcc, budgetMs, targetFps, farShadows, world, remix, sunLat, sunDecl; int gtao, captureKeep, timeSun;
     float gameLights, frameCap; int lightShadows, hdBudget;   /* v4.43 */
 } cfg;
 static int g_dbgView;   /* v4.33: debug view, from Debug= and changed in game with F10 */
@@ -115,7 +115,7 @@ static void load_config(void)
     cfg.taa = GetPrivateProfileIntA("JC2FX", "TemporalAA", 1, ini);
     cfg.contact = ini_float(ini, "ContactShadows", "0.6");
     cfg.giRays = GetPrivateProfileIntA("JC2FX", "GIRays", 2, ini); if (cfg.giRays < 1) cfg.giRays = 1; if (cfg.giRays > 8) cfg.giRays = 8;
-    cfg.world = ini_float(ini, "WorldTrace", "1.0");
+    cfg.world = ini_float(ini, "WorldTrace", "1.0"); cfg.remix = ini_float(ini, "RemixLight", "1.0");
     cfg.budgetMs = ini_float(ini, "GPUBudgetMs", "0");
     cfg.targetFps = ini_float(ini, "TargetFPS", "50");
     cfg.gtao = GetPrivateProfileIntA("JC2FX", "GTAO", 1, ini);
@@ -1298,9 +1298,11 @@ static BOOL rt_create(RT *r, UINT w, UINT h, DXGI_FORMAT f, UINT mips)
 
 static void gq_release(void);
 static void wt_release(void);
+static void rg_release(void);
 static void fx_release(void)
 {
     wt_release();
+    rg_release();
     gq_release();                     /* v4.31 timing queries hold the device: release them with it */
     for (int i = 0; i < 2; i++) if (g_fbStage[i]) { ID3D10Texture2D_Release(g_fbStage[i]); g_fbStage[i] = NULL; }
     g_fbPending = -1; g_fbValid = FALSE;
@@ -1718,12 +1720,12 @@ static void capture_frame(IDXGISwapChain *sc, int stage)
     static int idx; static BOOL armed, keyWas; static char stamp[32];
     if (stage == 0) {
         {   /* v4.33 F10 cycles the debug views in game: off -> AO -> bent normals -> reflection occlusion -> GI -> reflections -> off */
-            static BOOL f10Was; static const int views[] = { 0, 4, 11, 12, 13, 3, 5, 14, 15 };
-            static const char *names[] = { "off (normal picture)", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "13 = far shadows", "3 = light bounce (GI)", "5 = reflections", "14 = the ray tracer's world", "15 = open sky" };
+            static BOOL f10Was; static const int views[] = { 0, 16, 17, 4, 11, 12, 13, 3, 5, 14, 15 };
+            static const char *names[] = { "off (normal picture)", "16 = Remix: the traced light", "17 = Remix: what it does to the picture", "4 = ambient occlusion", "11 = bent normals", "12 = reflection occlusion", "13 = far shadows", "3 = light bounce (GI)", "5 = reflections", "14 = the ray tracer's world", "15 = open sky" };
             BOOL f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
             if (f10 && !f10Was) {
-                int i = 0; for (int k = 0; k < 9; k++) if (views[k] == g_dbgView) i = k;
-                i = (i + 1) % 9; g_dbgView = views[i];
+                int i = 0; for (int k = 0; k < 11; k++) if (views[k] == g_dbgView) i = k;
+                i = (i + 1) % 11; g_dbgView = views[i];
                 logf_("debug view (F10): %s", names[i]);
             }
             f10Was = f10;
@@ -1900,6 +1902,7 @@ static void gq_collect(void)
 }
 
 #include "worldtrace.h"
+#include "remixgame.h"
 
 static void gq_begin(void)
 {
@@ -2073,6 +2076,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
 
     BOOL live = fx.effects && g_snapValid && fx.frames - g_snapFrame <= 2;
     wt_frame(live);
+    rg_frame(live);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     float dt = fx.qpf.QuadPart ? (float)((double)(now.QuadPart - fx.lastT.QuadPart) / (double)fx.qpf.QuadPart) : 0.016f;
     fx.lastT = now;
@@ -2138,7 +2142,7 @@ static void fx_render_inner(IDXGISwapChain *sc)
         UINT tw = fx.legacy ? hw : (hw + 1) / 2;
         if (cfg.gi) run_pass(PS_TRACEGI, 2, og, tw, hh, 2, s2);
         if (cfg.refl && g_raysNow > 0.5f) run_pass(PS_TRACEREFL, 1, &r[RT_REFLRAW].rtv, tw, hh, 2, s2);
-        BOOL world = cfg.gi && wt_trace(); int refl = world && wt_reflect() ? RT_WREFL : RT_REFLRAW; int giRaw = world ? RT_WGI : RT_GIRAW, bentRaw = world ? RT_WBENT : RT_BENTRAW;
+        int world = cfg.gi ? wt_trace() : 0, refl = world & 2 ? RT_WREFL : RT_REFLRAW, giRaw = world & 1 ? RT_WGI : RT_GIRAW, bentRaw = world & 1 ? RT_WBENT : RT_BENTRAW;
         ID3D10RenderTargetView *o4[4] = { r[RT_ACCGI].rtv, r[RT_ACCREFL].rtv, r[RT_META].rtv, r[RT_ACCBENT].rtv };
         ID3D10ShaderResourceView *s10[10] = { r[giRaw].srv, r[refl].srv, r[RT_ND].srv, r[RT_HISTGI].srv, r[RT_HISTREFL].srv, r[RT_PREVMETA].srv, r[RT_RAD].srv,
                                               NULL, r[bentRaw].srv, r[RT_HISTBENT].srv };   /* t7 is the colour LUT slot */
@@ -2162,8 +2166,8 @@ static void fx_render_inner(IDXGISwapChain *sc)
             ID3D10Device_GenerateMips(fx.dev, r[RT_LIGHT].srv);
         }
         ID3D10ShaderResourceView *c10[10] = { fx.sceneSRV, r[gi].srv, r[RT_ACCREFL].srv, r[RT_ND].srv, r[RT_DEPTH].srv, r[RT_ACCBENT].srv,
-                                            r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv, NULL, r[RT_LIGHT].srv, world && wt_sun_ok() ? r[RT_WSUN].srv : NULL };      /* last frame's adaptation holds the sky colour */
-        run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 10, c10);
+                                            r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv, NULL, r[RT_LIGHT].srv, world & 4 ? r[RT_WSUN].srv : NULL };      /* last frame's adaptation holds the sky colour */
+        rg_bind(g_remixLit); run_pass(PS_COMPOSITE, 1, &r[RT_HDR].rtv, fx.w, fx.h, 10, c10); rg_bind(FALSE);
         if (g_lens.blur && !fx.legacy && r[RT_HDR2].rtv) {
             ID3D10ShaderResourceView *m4[4] = { r[RT_HDR].srv, NULL, NULL, r[RT_DEPTH].srv };
             run_pass(PS_MOTION, 1, &r[RT_HDR2].rtv, fx.w, fx.h, 4, m4); RT t = r[RT_HDR]; r[RT_HDR] = r[RT_HDR2]; r[RT_HDR2] = t;
@@ -2831,7 +2835,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID res)
             g_log = fopen(logp, "w");
         }
         char exe[MAX_PATH] = ""; GetModuleFileNameA(NULL, exe, MAX_PATH);
-        logf_("JC2FX v4.54 loaded into process %lu", GetCurrentProcessId());
+        logf_("JC2FX v4.55 loaded into process %lu", GetCurrentProcessId());
         logf_("game: %s", exe);
         logf_("JC2FX folder: %s | log: %s", g_dir, logp);
         load_config();

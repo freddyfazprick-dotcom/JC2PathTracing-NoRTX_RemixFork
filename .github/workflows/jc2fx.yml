@@ -20,7 +20,11 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v6
       with:
-        sparse-checkout: jc2fx
+        sparse-checkout: |
+          jc2fx
+          public/include
+          src/dxvk/rtx_render/rtx_software_lighting_api.h
+        sparse-checkout-cone-mode: false
 
     - name: Install Zig
       run: pip install --user ziglang==0.17.1
@@ -38,12 +42,18 @@ jobs:
         /tmp/overlay_test /tmp
         python3 -m ziglang cc -target x86-linux-musl -static -O2 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover -o /tmp/softrt_test tests/softrt_test.c
         /tmp/softrt_test
+        python3 -m ziglang cc -target x86-linux-musl -static -O1 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fno-sanitize-recover -o /tmp/remixlink_test tests/remixlink_test.c
+        /tmp/remixlink_test
 
     - name: Build
       run: |
         mkdir -p out
         python3 -m ziglang cc -target x86-windows-gnu -shared -O2 -Wall -Wextra -Wno-unused-parameter -Werror -o out/dxgi.dll jc2fx.c dxgi.def -lgdi32
-        rm -f out/*.pdb out/*.lib
+        mkdir -p out/remix tests-windows
+        python3 -m ziglang cc -target x86_64-windows-gnu -O2 -Wall -Wextra -Werror -Wno-unused-function -Wl,--subsystem,windows -o out/remix/JC2Remix.exe remix/host.c
+        python3 -m ziglang cc -target x86-windows-gnu -O2 -Wall -Wextra -Werror -o tests-windows/shaders.exe tests/shaders_windows.c
+        python3 -m ziglang cc -target x86-windows-gnu -O2 -Wall -Wextra -Werror -Wno-unused-function -o tests-windows/remix.exe tests/remix_windows.c
+        rm -f out/*.pdb out/*.lib out/remix/*.pdb tests-windows/*.pdb
         cp JC2FX.ini README.md out/
 
     - name: Upload
@@ -53,3 +63,89 @@ jobs:
         path: jc2fx/out
         if-no-files-found: error
         retention-days: 30
+
+    - name: Upload the tests for Windows
+      uses: actions/upload-artifact@v7
+      with:
+        name: jc2fx-tests-windows
+        path: jc2fx/tests-windows
+        if-no-files-found: error
+        retention-days: 7
+
+  # Every shader through the compiler the game's process uses.
+  shaders:
+    needs: jc2fx
+    runs-on: windows-latest
+    steps:
+    - uses: actions/download-artifact@v7
+      with:
+        name: jc2fx-tests-windows
+        path: tests
+    - name: Compile the shaders
+      run: tests\shaders.exe
+
+  # JC2Remix.exe with the renderer of the newest successful build, on a Vulkan driver that runs on the processor.
+  remix:
+    needs: jc2fx
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+    - uses: actions/download-artifact@v7
+      with:
+        name: jc2fx-tests-windows
+        path: tests
+    - uses: actions/download-artifact@v7
+      with:
+        name: jc2fx
+        path: out
+    - name: Get the renderer
+      id: renderer
+      shell: pwsh
+      run: |
+        $run = gh run list --workflow build.yml --branch main --status success --limit 1 --json databaseId,headSha | ConvertFrom-Json
+        "renderer of run $($run.databaseId), commit $($run.headSha)"
+        gh run download $run.databaseId --name remix-release --dir release
+        $trex = Get-ChildItem release -Recurse -Directory -Force -Filter .trex | Select-Object -First 1
+        Copy-Item $trex.FullName out/remix/.trex -Recurse -Force
+        Get-ChildItem out/remix/.trex -Force | Select-Object Name, Length | Format-Table
+        $has = Select-String -Path out/remix/.trex/d3d9.dll -Pattern remixinternal_ReadSoftwareLighting -SimpleMatch -Quiet
+        if (-not $has) { "::notice::The newest build has no software path tracer yet, so it is not tested." }
+        "ready=$("$has".ToLower())" >> $env:GITHUB_OUTPUT
+    - name: Get a Vulkan driver
+      if: steps.renderer.outputs.ready == 'true'
+      shell: pwsh
+      run: |
+        gh release download --repo pal1000/mesa-dist-win --pattern '*release-msvc.7z' --dir mesa
+        7z x (Get-ChildItem mesa/*.7z)[0].FullName -omesa/out -y | Out-Null
+        Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip -OutFile loader.zip
+        Expand-Archive loader.zip loader
+        Copy-Item (Get-ChildItem loader -Recurse -Filter vulkan-1.dll | Where-Object FullName -match 'x64')[0].FullName out/remix
+        $icd = (Get-ChildItem mesa/out/x64 -Recurse -Filter lvp_icd*.json)[0].FullName
+        New-Item HKLM:\SOFTWARE\Khronos\Vulkan\Drivers -Force | Out-Null
+        New-ItemProperty HKLM:\SOFTWARE\Khronos\Vulkan\Drivers -Name $icd -Value 0 -PropertyType DWord | Out-Null
+    - name: Path trace a made-up world
+      if: steps.renderer.outputs.ready == 'true'
+      shell: pwsh
+      run: |
+        tests/remix.exe "$pwd\out\remix" "$pwd\remix.bmp"
+        $code = $LASTEXITCODE
+        Get-Content out/remix/logs/JC2Remix.log -ErrorAction SilentlyContinue
+        exit $code
+    - name: Upload what it did
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: remix-test
+        path: |
+          remix.bmp
+          out/remix/logs
+          out/remix/**/*.log
+          out/remix/*.conf
+        if-no-files-found: ignore
+        retention-days: 7

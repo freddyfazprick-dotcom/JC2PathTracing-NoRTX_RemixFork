@@ -34,6 +34,8 @@ static struct {
     float root, day; int topNodes; SrtWorld w; double workMs;
 } wt = { .sweep = 2.0f };
 
+static BOOL g_remixLit;                              /* the Remix program lights this frame (remixgame.h) */
+static void rg_work(SrtWorld *w);
 static double wt_now(void) { static LARGE_INTEGER f; LARGE_INTEGER t; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart / (double)f.QuadPart; }
 
 /* ---- worker thread */
@@ -93,6 +95,7 @@ static DWORD WINAPI wt_worker(void *unused)
         }
         wt.workMs = (wt_now() - t0) * 1000.0;
         if (!wt.stop) wt_commit();
+        if (!wt.stop) rg_work(&wt.w);
     }
 }
 
@@ -208,11 +211,12 @@ static void wt_frame(BOOL live)
     if (DIAG_FRAME(fx.frames)) logf_("ray tracer: %d meshes, %d triangles in the world (%d found no room), a round over all draws takes %.1f s, the worker's last step %.1f ms", wt.w.nlive, wt.w.ntri, wt.w.full, wt.sweep, wt.workMs);
 }
 /* Whether this frame gets a traced sun shadow (the constants are written before the passes run). */
-static BOOL wt_sun_ok(void) { return g_wtOn && wt.ready && cfg.gi && cfg.farShadows > 0.0f && g_raysNow >= 1.0f && fx.ps[PS_WORLDSUN] && cam.valid && cam.frame == g_frameNo + 1 && cam.sunValid && cam.sun[1] > 0.02f; }
-/* Traces, between the screen-space GI and the temporal filter. TRUE: RT_WGI and RT_WBENT are to be used from here on. */
-static BOOL wt_trace(void)
+static BOOL wt_sun_ok(void) { return !g_remixLit && g_wtOn && wt.ready && cfg.gi && cfg.farShadows > 0.0f && g_raysNow >= 1.0f && fx.ps[PS_WORLDSUN] && cam.valid && cam.frame == g_frameNo + 1 && cam.sunValid && cam.sun[1] > 0.02f; }
+/* Traces, between the screen-space GI and the temporal filter, and gives what is to be used from here on: 1: RT_WGI and RT_WBENT,
+   2: RT_WREFL, 4: RT_WSUN. When Remix lights the frame, only the reflections are traced here. */
+static int wt_trace(void)
 {
-    if (!g_wtOn) return FALSE;
+    int got = 0; if (!g_wtOn) return 0;
     RT *r = fx.rt; float up = cam.sunValid ? cam.sun[1] : 0.5f, t = (up + 0.05f) / 0.17f; t = t < 0 ? 0 : t > 1 ? 1 : t; wt.day = 0.06f + 0.94f * t * t * (3.0f - 2.0f * t);
     ID3D10ShaderResourceView *s4[4] = { r[RT_ND].srv, r[RT_RAD].srv, r[RT_GIRAW].srv, r[RT_BENTRAW].srv };
     if (wt.seeState == WT_FREE && fx.frames >= wt.seeFrame + 6 && cam.valid && cam.frame == g_frameNo + 1) {
@@ -220,19 +224,17 @@ static BOOL wt_trace(void)
         ID3D10Device_CopyResource(fx.dev, (ID3D10Resource *)wt.seeSt, (ID3D10Resource *)wt.see.tex);
         memcpy(wt.seeVP, cam.vp, 64); memcpy(wt.seeCam, cam.campos, 12); wt.seeLevel = wt.day; wt.seeFrame = fx.frames; wt.seeState = WT_GPU;
     }
-    if (!wt.ready || g_raysNow < 1.0f || !(cam.valid && cam.frame == g_frameNo + 1)) return FALSE;
-    float *p; if (FAILED(ID3D10Buffer_Map(wt.cb, D3D10_MAP_WRITE_DISCARD, 0, (void **)&p))) return FALSE;
+    if (!wt.ready || g_raysNow < 1.0f || !(cam.valid && cam.frame == g_frameNo + 1)) return 0;
+    float *p; if (FAILED(ID3D10Buffer_Map(wt.cb, D3D10_MAP_WRITE_DISCARD, 0, (void **)&p))) return 0;
     float c[8] = { wt.root, wt.day, 0.7f * cfg.world, cfg.world < 1.0f ? cfg.world : 1.0f, 120.0f, g_raysNow > 2.5f ? 2.0f : 1.0f, 0.12f, 0.0f }; memcpy(p, c, sizeof c); ID3D10Buffer_Unmap(wt.cb);
     ID3D10ShaderResourceView *b[3] = { wt.nodeV, wt.triV, wt.radV }, *none[3] = { 0 }; ID3D10RenderTargetView *o[2] = { r[RT_WGI].rtv, r[RT_WBENT].rtv };
     ID3D10Device_PSSetConstantBuffers(fx.dev, 1, 1, &wt.cb); ID3D10Device_PSSetShaderResources(fx.dev, 10, 3, b);
-    run_pass(PS_WORLD, 2, o, (fx.w / 2 + 1) / 2, fx.h / 2, 4, s4);
-    if (wt_sun_ok()) run_pass(PS_WORLDSUN, 1, &r[RT_WSUN].rtv, fx.w / 2, fx.h / 2, 1, s4);
+    if (!g_remixLit) { run_pass(PS_WORLD, 2, o, (fx.w / 2 + 1) / 2, fx.h / 2, 4, s4); got |= 1; }
+    if (wt_sun_ok()) { run_pass(PS_WORLDSUN, 1, &r[RT_WSUN].rtv, fx.w / 2, fx.h / 2, 1, s4); got |= 4; }
     if (cfg.refl && fx.ps[PS_WORLDREFL]) {
         ID3D10ShaderResourceView *q[4] = { r[RT_ND].srv, r[RT_RAD].srv, r[RT_REFLRAW].srv, r[RT_ADAPT0 + (int)((fx.frames & 1) ^ 1)].srv };
-        run_pass(PS_WORLDREFL, 1, &r[RT_WREFL].rtv, (fx.w / 2 + 1) / 2, fx.h / 2, 4, q);
+        run_pass(PS_WORLDREFL, 1, &r[RT_WREFL].rtv, (fx.w / 2 + 1) / 2, fx.h / 2, 4, q); got |= 2;
     }
     ID3D10Device_PSSetShaderResources(fx.dev, 10, 3, none);
-    return TRUE;
+    return got;
 }
-/* After wt_trace: whether RT_WREFL replaces the screen-space reflections. */
-static BOOL wt_reflect(void) { return cfg.refl && fx.ps[PS_WORLDREFL] != NULL; }

@@ -1,17 +1,24 @@
 # Just Cause 2 as a scene for the path tracer (this fork)
 
-JC2FX (`jc2fx/`) is the DirectX 10 side of this project. It runs inside the 32-bit game as `dxgi.dll`, reads the scene
-and will hand it to the renderer through the Remix API. This page records what was measured and what is still missing.
+JC2FX (`jc2fx/`) is the DirectX 10 side of this project. It runs inside the 32-bit game as `dxgi.dll`, reads the scene and
+hands it to the renderer through the Remix API. The game keeps drawing its own picture; what comes back is the light.
 
 ## Route
 ```
-JustCause2.exe (32-bit)                                   NvRemixBridge.exe (64-bit)
-  JC2FX (dxgi.dll): camera, meshes, textures, lights  ->    renderer (.trex)
-  bridge client (d3d9.dll): Remix API over shared memory
+JustCause2.exe (32-bit)                                       remix\JC2Remix.exe (64-bit)
+  JC2FX (dxgi.dll): solid world, camera, sun  -- shared -->     Remix API -> renderer (.trex\d3d9.dll)
+  relights the game's picture                 <- memory --     light, sun shadows and depth, 640x360
 ```
-The Remix API already carries meshes, instances, materials, textures and lights over the bridge. This fork adds the
-camera (`SetupCamera`). With this route the game's DirectX 10 calls do not have to cross the bridge one by one, and
-DXVK's DirectX 10/11 front ends (`dx10-frontend.yml`, still not compiling) are not needed.
+| Part | File |
+|---|---|
+| Shared memory, plain C for both sides | `jc2fx/remixlink.h` |
+| The game's side: starts the program, sends, receives | `jc2fx/remixgame.h` |
+| The program | `jc2fx/remix/host.c` |
+| The light over the game's picture | `RemixLight` in `jc2fx/jc2fx_effects.hlsl` |
+
+One unit is one metre there (`rtx.sceneScale = 0.01`). The light arrives a frame or two late, so each pixel is looked up
+through its place in the world and counts only where the depth agrees. The game's DirectX 10 calls do not cross a process border,
+and DXVK's DirectX 10/11 front ends (`dx10-frontend.yml`, still not compiling) are not needed.
 
 ## Measured on two captured frames (3,895 draws into the scene)
 | Fact | Result |
@@ -27,8 +34,7 @@ Only 31 to 35 % of the triangles have an object matrix proven this way. The othe
 their shaders move per frame (skinned, foliage, instanced) is not sorted out yet.
 
 ## Missing
-1. JC2FX: keep recovered meshes, tell static from moving ones, and send camera, meshes, instances and lights.
-2. UVs, normals and materials: only positions are captured so far.
-3. Software ray tracing, see [SoftwareRayTracing.md](SoftwareRayTracing.md). The GTX 1650 Ti reports no Vulkan ray
-   tracing extensions, so the renderer cannot start on it before this exists.
-4. The renderer's picture back in the game's window.
+1. Lamps, so that the traced light can be used at night.
+2. Moving things: people, vehicles and plants are lit by the light around them, but cast no traced shadow.
+3. Textures and materials: every triangle has one colour, taken from the picture.
+4. Reflections from the renderer. JC2FX traces its own (`PS_WorldRefl`).

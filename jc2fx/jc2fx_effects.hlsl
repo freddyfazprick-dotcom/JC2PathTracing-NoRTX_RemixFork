@@ -30,6 +30,15 @@ cbuffer P : register(b0)
     float4 g_wet;                 // x = how wet the ground is, y = how far puddles have filled, z = the traced sun shadow is valid, w unused
     float4 g_camera;              // x = share of the frame the shutter is open, y = blur of what is close to the eye (pixels), z = lens ghosts, w unused
 };
+// The light the Remix fork path traced (remixgame.h fills it). All zero when there is none.
+cbuffer R : register(b2)
+{
+    float4 g_rx, g_ry, g_rz;      // from a place in the world, relative to the camera, into the traced picture: x and y times depth, depth
+    float4 g_rs;                  // its size, how far it replaces the game's light (0..1), contrast of the change
+    float4 g_rsun;                // the sun it was traced with, as what a white surface facing it reflects
+    float4 g_rzen, g_rhor;        // its sky straight up and at the horizon; w of the first = share of it below the horizon
+};
+Texture2D tRemixLight : register(t13); Texture2D tRemixDepth : register(t14);   // light from everything but the sun; depth and visible share of the sun
 
 Texture2D t0 : register(t0); Texture2D t1 : register(t1); Texture2D t2 : register(t2); Texture2D t3 : register(t3);
 Texture2D t4 : register(t4); Texture2D t5 : register(t5); Texture2D t6 : register(t6);
@@ -580,6 +589,48 @@ float4 Silencer(float2 uv, float sceneZ)
     return float4(float3(0.95, 0.98, 1.04) * (light * (1.0 - 0.9 * cap) * around / 0.18), cover);
 }
 
+// The traced light at this pixel: light from the sky, from lamps and from other surfaces, a = how much of the picture's light it
+// replaces. sun = how much of the sun is visible. The picture is smaller and a frame or two old, so each of its four pixels
+// around the place counts only as far as it shows the same surface.
+float4 RemixLight(float2 uv, float z, out float sun)
+{
+    sun = 1.0; if (g_rs.z <= 0.0) return 0;
+    float4 p = float4(ViewDirToWorld(UVToView(uv, z)), 1.0); float d = dot(p, g_rz); if (d < 0.3) return 0;
+    float2 q = (float2(dot(p, g_rx), -dot(p, g_ry)) / d * 0.5 + 0.5) * g_rs.xy - 0.5, base = floor(q), f = q - base;
+    float4 sum = 0; float all = 0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        float2 o = float2(i & 1, i >> 1), at = base + o; if (any(at < 0.0) || any(at >= g_rs.xy)) continue;
+        float2 ds = tRemixDepth.Load(int3(at, 0)).xy; float2 b = lerp(1.0 - f, f, o);
+        float w = (b.x * b.y + 0.02) * saturate(2.0 - abs(ds.x - d) / (0.05 + d * 0.02)); if (!(w > 0.0)) continue;      // the sky lies at infinity
+        sum += float4(tRemixLight.Load(int3(at, 0)).rgb, ds.y) * w; all += w;
+    }
+    if (all < 0.02)
+    {
+        // Something stood in front of this place there, or it was outside the picture: its light is that of the same wall or
+        // ground next to it.
+        sum = 0; all = 0;
+        [loop] for (int k = 0; k < 24; k++)
+        {
+            float a = k * 0.785398 + (k >> 3) * 0.4, r = float(3 << (2 * (k >> 3))) * 0.8; float2 at = clamp(floor(q + 0.5 + float2(cos(a), sin(a)) * r), 0.0, g_rs.xy - 1.0);
+            float2 ds = tRemixDepth.Load(int3(at, 0)).xy; float w = saturate(2.0 - abs(ds.x - d) / (0.1 + d * 0.04)) / (r * r); if (!(w > 0.0)) continue;
+            sum += float4(tRemixLight.Load(int3(at, 0)).rgb, ds.y) * w; all += w;
+        }
+        if (all < 1e-5) return 0;
+        sum /= all; all = 1.0;
+    }
+    else sum /= all;
+    sun = saturate(sum.a);
+    return float4(sum.rgb, g_rs.z * smoothstep(0.02, 0.2, all) * (1.0 - smoothstep(220.0, 320.0, z)));      // the traced world ends at 350 m
+}
+// What a surface that sees the whole sky gets from it: the averages of getSkyRadiance in software_trace.comp.slang over the
+// directions above a wall and above level ground. up = how far the surface points up.
+float3 OpenSky(float up)
+{
+    float share = up * 0.5 + 0.5;
+    return share * lerp(g_rhor.rgb, g_rzen.rgb, lerp(0.61, 0.8, saturate(up))) + (1.0 - share) * g_rhor.rgb * g_rzen.w;
+}
+
 float4 Lit(float4 vpos, float2 uv)
 {
     float2 px = g_screen.zw;
@@ -604,6 +655,7 @@ float4 Lit(float4 vpos, float2 uv)
         float3 sky = t6.SampleLevel(sPoint, float2(1.0 / 6.0, 0.5), 0).rgb;
         // Share of direct sunlight in the pixel, from its brightness: a pixel the game already shaded has no sun left to take away.
         float ref = SunnyShade(sky), sunlit = smoothstep(ref * 0.25, ref * 0.8, Luma(hdr));
+        float remixSun; float4 remix = RemixLight(uv, z, remixSun);
         if (g_fx2.x > 0.5)
         {
             float4 gi = Upsample(t1, uv, z);
@@ -612,8 +664,8 @@ float4 Lit(float4 vpos, float2 uv)
             if (dbg == 11) return DBG(Upsample(t5, uv, z).xyz * 0.5 + 0.5);
             // ray AO counted hits and needed a 1.6 power to look right; GTAO is already the exact cosine-weighted value
             float ao = pow(saturate(gi.a), g_fx4.z > 0.5 ? 1.0 : 1.6); aoS = ao;
-            float3 aoMB = lerp(1.0, MultiBounceAO(ao, albedo), g_gi.y * fade * (1.0 - saturate(l * 2.0) * 0.6));
-            hdr = hdr * aoMB + albedo * gi.rgb * g_gi.x * fade * Luma(aoMB);
+            float3 aoMB = lerp(1.0, MultiBounceAO(ao, albedo), g_gi.y * fade * (1.0 - saturate(l * 2.0) * 0.6) * (1.0 - 0.5 * remix.a));      // the traced light has the large corners, not the small ones
+            hdr = hdr * aoMB + albedo * gi.rgb * g_gi.x * fade * Luma(aoMB) * (1.0 - remix.a);
         }
         // contact shadows: march from the surface toward the real sun through the depth buffer (needs the engine link)
         if (g_sun.w > 0.5 && g_link.y > 0.0 && z < 70.0 && sunlit > 0.0)
@@ -672,9 +724,20 @@ float4 Lit(float4 vpos, float2 uv)
                 hdr *= 1.0 - occ * fadeIn * g_fx4.w * sunlit * saturate(ndl * 3.0) * 0.55;
             }
         }
+        if (remix.a > 0.0)
+        {
+            // The sun can only be taken away: a shadow the game drew may come from something the traced world does not have.
+            float up = UpOf(t3.SampleLevel(sPoint, uv, 0).xyz), ndl = saturate(dot(t3.SampleLevel(sPoint, uv, 0).xyz, g_sun.xyz)) * step(0.5, g_sun.w);
+            float3 sun = g_rsun.rgb * ndl, had = OpenSky(up) + sun * sunlit, has = remix.rgb + sun * min(sunlit, remixSun);
+            float3 gain = pow(clamp(has / max(had, 1e-3), 0.12, 3.0), g_rs.w);
+            if (dbg == 16) return DBG(ToGamma(TM((remix.rgb + sun * remixSun) * 0.6)));
+            if (dbg == 17) return DBG(saturate(gain * 0.5));
+            hdr *= lerp(1.0, gain, remix.a);
+        }
+        else if (dbg == 16 || dbg == 17) return DBG(float3(0.15, 0.0, 0.15));
         float skySeen = SkySeen(uv, z);
         if (dbg == 15) return DBG(skySeen.xxx);
-        if (g_look.x > 0.0) hdr = Skylight(hdr, uv, aoS, sky, g_look.x * lerp(0.25, 1.0, skySeen));
+        if (g_look.x > 0.0) hdr = Skylight(hdr, uv, aoS, sky, g_look.x * lerp(0.25, 1.0, skySeen) * (1.0 - 0.75 * remix.a));
         if (g_film.x > 0.0 && g_sun.w > 0.5 && z > 2.0 && z < 600.0) hdr = LeafGlow(hdr, normalize(UVToView(uv, 1.0)), sunlit, aoS);
         // Rain. Water fills the pores of a surface, which makes it darker and richer in colour, and lies on level ground as puddles.
         // It falls only where the sky is open, so the ground under a roof stays dry.

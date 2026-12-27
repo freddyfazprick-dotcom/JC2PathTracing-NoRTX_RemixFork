@@ -31,6 +31,8 @@ typedef struct {
     float mn[3], mx[3], mid[3];
     double first, last;                          /* seconds: when it was seen here first and last */
     int live, tri, ntri, node, nnode; float root;
+    unsigned id;                                 /* a new one each time it joins the world */
+    unsigned sent; float tone[3]; double told;   /* remixlink.h: in which session it was sent, its mean colour then, and when */
 } SrtMesh;
 typedef struct { int first, count; } SrtRange;
 typedef struct { SrtRange *r; int n, cap; } SrtFree;
@@ -40,6 +42,7 @@ typedef struct {
     SrtFree freeTri, freeNode; float root; int topNodes;
     SrtRange *dTri, *dNode, *dRad; int ndTri, ndNode, ndRad, dirtyTris; int topDirty;
     int *idx; float *box; int full;              /* scratch for building; full: triangles that found no room */
+    unsigned lastId, *gone; int ngone, lost;     /* the ids that left the world; lost: some could not be noted, so nobody knows what is left */
 } SrtWorld;
 
 /* ---- ranges of the two arrays */
@@ -65,12 +68,12 @@ static void srt_give(SrtFree *f, int first, int n)
 
 static void srt_free(SrtWorld *w)
 {
-    free(w->tri); free(w->node); free(w->rad); free(w->mesh); free(w->freeTri.r); free(w->freeNode.r); free(w->dTri); free(w->dNode); free(w->dRad); free(w->idx); free(w->box);
+    free(w->tri); free(w->node); free(w->rad); free(w->mesh); free(w->freeTri.r); free(w->freeNode.r); free(w->dTri); free(w->dNode); free(w->dRad); free(w->idx); free(w->box); free(w->gone);
     memset(w, 0, sizeof *w);
 }
 static void srt_reset(SrtWorld *w)
 {
-    w->nmesh = w->nlive = w->ntri = w->ndTri = w->ndNode = w->ndRad = w->dirtyTris = w->topNodes = w->full = 0; w->root = SRT_EMPTY; w->topDirty = 1;
+    w->nmesh = w->nlive = w->ntri = w->ndTri = w->ndNode = w->ndRad = w->dirtyTris = w->topNodes = w->full = w->ngone = 0; w->lost = 1; w->root = SRT_EMPTY; w->topDirty = 1;
     for (int i = 0; i < 4096; i++) w->head[i] = -1;
     w->freeTri.n = w->freeNode.n = 1; w->freeTri.r[0].first = 0; w->freeTri.r[0].count = SRT_TRIS; w->freeNode.r[0].first = SRT_TOP; w->freeNode.r[0].count = SRT_NODES - SRT_TOP;
 }
@@ -81,8 +84,8 @@ static int srt_init(SrtWorld *w)
     w->tri = (float *)calloc(SRT_TRIS, 48); w->node = (float *)calloc(SRT_NODES, 64); w->rad = (float *)calloc(SRT_TRIS, 16); w->mesh = (SrtMesh *)calloc(SRT_MESHES, sizeof(SrtMesh));
     w->freeTri.r = (SrtRange *)calloc(SRT_MESHES + 2, sizeof(SrtRange)); w->freeNode.r = (SrtRange *)calloc(SRT_MESHES + 2, sizeof(SrtRange));
     w->dTri = (SrtRange *)calloc(SRT_MESHES, sizeof(SrtRange)); w->dNode = (SrtRange *)calloc(SRT_MESHES, sizeof(SrtRange)); w->dRad = (SrtRange *)calloc(SRT_MESHES, sizeof(SrtRange));
-    w->idx = (int *)calloc(SRT_TRIS, sizeof(int)); w->box = (float *)calloc(SRT_TRIS, 36);
-    if (!w->tri || !w->node || !w->rad || !w->mesh || !w->freeTri.r || !w->freeNode.r || !w->dTri || !w->dNode || !w->dRad || !w->idx || !w->box) { srt_free(w); return 0; }
+    w->idx = (int *)calloc(SRT_TRIS, sizeof(int)); w->box = (float *)calloc(SRT_TRIS, 36); w->gone = (unsigned *)calloc(SRT_MESHES, sizeof(unsigned));
+    if (!w->tri || !w->node || !w->rad || !w->mesh || !w->freeTri.r || !w->freeNode.r || !w->dTri || !w->dNode || !w->dRad || !w->idx || !w->box || !w->gone) { srt_free(w); return 0; }
     srt_reset(w); return 1;
 }
 
@@ -130,7 +133,7 @@ static void srt_unlink(SrtWorld *w, int i) { int *p = &w->head[w->mesh[i].hash &
 static void srt_drop(SrtWorld *w, int i)
 {
     SrtMesh *m = &w->mesh[i];
-    if (m->live) { srt_give(&w->freeTri, m->tri, m->ntri); srt_give(&w->freeNode, m->node, m->nnode); w->nlive--; w->ntri -= m->ntri; w->topDirty = 1; }
+    if (m->live) { srt_give(&w->freeTri, m->tri, m->ntri); srt_give(&w->freeNode, m->node, m->nnode); w->nlive--; w->ntri -= m->ntri; w->topDirty = 1; if (w->ngone < SRT_MESHES) w->gone[w->ngone++] = m->id; else w->lost = 1; }
     srt_unlink(w, i); int last = --w->nmesh;
     if (last != i) { srt_unlink(w, last); *m = w->mesh[last]; m->next = w->head[m->hash & 4095]; w->head[m->hash & 4095] = i; }
 }
@@ -175,7 +178,7 @@ static int srt_enter(SrtWorld *w, SrtMesh *m, const float *pos, int n, int strip
         for (int k = 0; k < 3; k++) { q[k] = a[k]; q[4+k] = a[3+k] - a[k]; q[8+k] = a[6+k] - a[k]; } q[3] = q[7] = q[11] = 0;
     }
     free(from); memset(w->rad + 4 * tri, 0, (size_t)nt * 16);
-    m->tri = tri; m->ntri = nt; m->node = node; m->nnode = at - node; m->live = 1; srt_give(&w->freeTri, tri + nt, room - nt); srt_give(&w->freeNode, at, need - (at - node));
+    m->tri = tri; m->ntri = nt; m->node = node; m->nnode = at - node; m->live = 1; m->id = ++w->lastId; m->sent = 0; srt_give(&w->freeTri, tri + nt, room - nt); srt_give(&w->freeNode, at, need - (at - node));
     w->nlive++; w->ntri += nt; w->topDirty = 1; w->dirtyTris += nt;
     w->dTri[w->ndTri].first = tri; w->dTri[w->ndTri++].count = nt; if (m->nnode) { w->dNode[w->ndNode].first = node; w->dNode[w->ndNode++].count = m->nnode; }
     if (w->ndRad < SRT_MESHES) { w->dRad[w->ndRad].first = tri; w->dRad[w->ndRad++].count = nt; }         /* no colour yet */

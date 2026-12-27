@@ -151,6 +151,17 @@ never entered, and Alt+Tab switches at once. The mouse is locked to the picture 
 - When the new shaders do not compile, JC2FX uses the v4.48 shaders with their own pass order. `JC2FX.log` says so.
 - `tests/offline_frame.py` runs the shaders on an F11 capture without the game.
 
+**New in v4.55: light path traced by Remix** (`RemixLight`, console variable `remix`)
+
+`remix\JC2Remix.exe` runs this repository's Remix renderer next to the game. JC2FX sends it the solid world it already keeps
+for its own ray tracer, the camera and the sun; Remix path traces the light without ray-tracing hardware and sends it back.
+JC2FX divides each pixel by the light the game gave it and multiplies it by the traced light. Where the traced picture has no
+matching surface, at night, beyond 300 m, or when Remix does not start, JC2FX's own effects are used as before. The F10 views 16
+and 17 show the traced light and what it changes; `remix\logs\JC2Remix.log` and `JC2FX.log` say what happened.
+
+Files: `remixlink.h` (shared memory, tested on Linux by `tests/remixlink_test.c`), `remixgame.h` (the game's side),
+`remix/host.c` (the program), `RemixLight` in `jc2fx_effects.hlsl`.
+
 **New in v4.53: software ray tracer** (`WorldTrace`, console variable `world`)
 
 - JC2FX keeps a copy of the solid world within 350 m and traces rays through it in a pixel shader. No ray tracing hardware
