@@ -61,9 +61,16 @@ jobs:
         .\game.exe $dll game.bmp
         $code = $LASTEXITCODE
         "== vertex shader"
+        New-Item -ItemType Directory shaders | Out-Null
+        $env:DXVK_SHADER_DUMP_PATH = "$pwd\shaders"
         .\game.exe $dll shader.bmp shader
         $code = [Math]::Max([Math]::Abs($code), [Math]::Abs($LASTEXITCODE))
         Get-ChildItem -Recurse -Filter *.log | ForEach-Object { "== $($_.Name)"; Get-Content $_ -Tail 60 }
+        # The shaders of a failed run, readable without the artifact.
+        if ($code -ne 0) {
+          Get-ChildItem shaders -Filter *.spv | Where-Object { $_.Name -match '^(VS|FS)_' -and $_.Length -lt 60000 } | Select-Object -First 8 |
+            ForEach-Object { "spirv $($_.Name) $([Convert]::ToBase64String([IO.File]::ReadAllBytes($_.FullName)))" }
+        }
         exit $code
     - name: Upload what it did
       if: always()
