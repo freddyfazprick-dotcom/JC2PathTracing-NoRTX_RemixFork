@@ -1,6 +1,6 @@
 # Portal 2 on this Remix fork, for cards without ray-tracing hardware
 
-Status: draft, waiting for approval. Nothing here is built yet.
+Status: approved on 2026-12-27, with better textures added. Progress: `docs/superpowers/plans/2026-12-27-portal2-stage1.md`.
 
 ## Why
 Play your own copy of Portal 2 with the full Remix renderer on a GTX 1650 Ti (4 GB, no ray-tracing hardware): as fast as
@@ -14,7 +14,7 @@ possible, at the best quality the card can hold. Rays go through the screen firs
 
 ## Not goals
 - Online co-op or any use on servers with anti-cheat. Single-player and local co-op only.
-- New art. Portal 2 keeps its own look; this changes how it is lit.
+- New art. Portal 2 keeps its own look; its textures get finer, not different.
 - DLSS, Ray Reconstruction, frame generation, neural caches: the card can not run them.
 - No game files in the repository or in a download.
 
@@ -56,6 +56,15 @@ B follows from the request: full Remix, heavily optimized, closer to Minecraft-s
 6. **Lights.** One shadow ray per pixel to one light, picked by how much it matters there and reused over time.
 7. **Clean-up.** Reuse over time and an edge-aware filter, then upscaling with one of Remix's methods that needs no RTX.
 
+## Better textures
+- A tool on the player's PC reads their own game files and gives each world and model texture a new, twice as large top
+  size. The old sizes stay in the file unchanged, and colours are held to the original's. No game art leaves the PC.
+- An AI upscaler (Real-ESRGAN, a separate download) adds the detail; without it the tool sharpens in a simple way.
+- Largest side 1024 by default: the game is a 32-bit program and the card has 4 GB.
+- Menus, effects and fixed-size textures are left alone.
+- Remix recognises materials by the contents of their texture. Improved textures therefore do not work together with
+  p2-rtx's lists until stage 5, when the renderer looks up the original's fingerprint.
+
 ## The software tree
 - One tree per mesh, built once on a worker thread, and a small tree over all meshes rebuilt each frame.
 - Test chambers do not move, so nearly all work happens while a level loads. Moving panels, cubes and doors only
@@ -90,8 +99,8 @@ Each stage ends with something to look at in the game.
 
 | Stage | Result | Stop and rethink if |
 |---|---|---|
-| 1 | Renderer starts on the 1650 Ti and shows Portal 2's first hit without light | the driver lacks another feature Remix needs |
-| 2 | Software tree and test view of a chamber, with timings | rays cost more than twice the budget |
+| 1 | Renderer starts on the 1650 Ti and shows the game's own picture | the driver lacks another feature Remix needs |
+| 2 | p2-rtx's Remix changes ported, scene captured, software tree and test view of a chamber, with timings | rays cost more than twice the budget |
 | 3 | Screen rays, software fallback, direct light and shadows | |
 | 4 | Portals, light cache, clean-up | |
 | 5 | Material and model replacements, quality levels, tuning | |
