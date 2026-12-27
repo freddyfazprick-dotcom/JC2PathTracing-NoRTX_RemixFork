@@ -20,9 +20,12 @@ A host that draws its own picture reads the light with `remixinternal_ReadSoftwa
 ### D3D9 games
 The game keeps drawing its picture, and the traced light is applied to it. Textures, characters and particles stay as they are.
 
-1. `D3D9Rtx` hands over the draws of the fixed function pipeline, as it does for ray tracing hardware, and also lets the game
-   draw them (`rtx.softwareLighting.captureDraws`). `SoftwareLighting::addGameDraw` keeps solid geometry that the game drew in
-   two frames without a change.
+1. `D3D9Rtx` hands over draws as it does for ray tracing hardware, and also lets the game draw them
+   (`rtx.softwareLighting.captureDraws`). Of the fixed function pipeline, `SoftwareLighting::addGameDraw` keeps solid geometry
+   that the game drew in two frames without a change, and places it with the matrix of the draw.
+   Only a vertex shader itself knows where it puts a draw. Remix makes it write its positions to a buffer
+   (`rtx.useVertexCapture`), which the CPU reads some frames later. `rtx.softwareLighting.capturedDrawsPerFrame` draws take
+   turns. `rtx_software_capture.*` finds the world in them: geometry that stayed in place while the camera moved.
 2. `software_material.comp.slang` averages each texture into one color, which colors the light a surface passes on.
 3. `software_gain.comp.slang` compares the traced picture with the one of the game. The filter smooths the difference along
    surfaces, so the pattern of textures cancels out.
@@ -32,8 +35,9 @@ The game keeps drawing its picture, and the traced light is applied to it. Textu
 This runs before the game draws its interface when Remix recognizes the interface, for which its textures have to be marked as
 usual. Otherwise, and with multisampling, it runs at the end of the frame, over the interface.
 
-Not traced yet: draws with vertex shaders, skinned characters, alpha tested and blended surfaces. They get the light of the
-surface behind them. Games that draw everything with vertex shaders keep their picture.
+Not traced yet: skinned characters, what moves by a vertex shader, alpha tested and blended surfaces. They get the light of the
+surface behind them. As with ray tracing hardware, the camera comes from the view and projection matrices of D3D9. A game that
+only gives them to its shaders keeps its picture.
 
 `tests/software_scene_test.cpp` compares the trees with testing every triangle. `tests/software_game_test.cpp` plays a small D3D9
 game with the built renderer and checks that the traced light adds the shadow which the game does not draw.

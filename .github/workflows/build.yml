@@ -106,8 +106,13 @@ jobs:
       run: |
         "rtx.softwareLighting.height = 180", "rtx.hideSplashMessage = True" | Set-Content rtx.conf
         $env:DXVK_LOG_PATH = "$pwd"
-        .\game.exe (Resolve-Path ..\release\.trex\d3d9.dll) game.bmp
+        $dll = Resolve-Path ..\release\.trex\d3d9.dll
+        "== fixed function pipeline"
+        .\game.exe $dll game.bmp
         $code = $LASTEXITCODE
+        "== vertex shader"
+        .\game.exe $dll shader.bmp shader
+        $code = [Math]::Max([Math]::Abs($code), [Math]::Abs($LASTEXITCODE))
         Get-ChildItem -Recurse -Filter *.log | ForEach-Object { "== $($_.Name)"; Get-Content $_ -Tail 60 }
         exit $code
     - name: Upload what it did

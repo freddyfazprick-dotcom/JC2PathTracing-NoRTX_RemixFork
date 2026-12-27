@@ -1,3 +1,4 @@
+#include "rtx_software_capture.h"
 #include "rtx_software_scene.h"
 
 #include <algorithm>
@@ -378,6 +379,88 @@ namespace {
   }
 }
 
+namespace {
+  Bounds makeBounds(const float x, const float y, const float z) {
+    Bounds bounds;
+    bounds.min[0] = x; bounds.min[1] = y; bounds.min[2] = z;
+    bounds.max[0] = x + 1.0f; bounds.max[1] = y + 1.0f; bounds.max[2] = z + 1.0f;
+    return bounds;
+  }
+
+  void testPlaceTracker() {
+    // Looks along z.
+    PlaceTracker::View view = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 } };
+    constexpr uint64_t kWall = 1, kDoor = 2, kWeapon = 3, kStill = 4, kBird = 5;
+    PlaceTracker tracker;
+    std::optional<PlaceTracker::PlaceId> wall, door;
+    uint32_t others = 0;
+    size_t removedDoors = 0, removedOthers = 0;
+    for (uint32_t round = 1; round <= 40; round++) {
+      const float camera[3] = { 0.1f * round, 0.0f, 0.0f };
+      const float still[3] = { 0.0f, 0.0f, 0.0f };
+      const float noise = (round & 1) != 0 ? 0.004f : -0.004f;
+      if (round < 25) {
+        const auto place = tracker.report(kWall, round, makeBounds(noise, noise, 8.0f + noise), camera);
+        check(!place || !wall, "a place starts to count only once");
+        wall = place ? place : wall;
+      }
+      // The door opens after round 10.
+      const auto place = tracker.report(kDoor, round, makeBounds(round <= 10 ? 2.0f : 4.0f, 0.0f, 9.0f), camera);
+      door = place && !door ? place : door;
+      others += tracker.report(kWeapon, round, makeBounds(camera[0], -0.5f, 0.5f), camera) ? 1 : 0;
+      others += tracker.report(kStill, round, makeBounds(0.0f, 3.0f, 9.0f), still) ? 1 : 0;
+      others += tracker.report(kBird, round, makeBounds(0.0f, 0.3f * round, 9.0f), camera) ? 1 : 0;
+      check(round > 1 || (!wall && !door), "nothing counts after one round");
+      for (const PlaceTracker::PlaceId id : tracker.endFrame(round, view)) {
+        removedDoors += id == door ? 1 : 0;
+        removedOthers += id == door || id == wall ? 0 : 1;
+        check(id != door || (round >= 13 && round <= 15), "the closed door is forgotten soon after it opened");
+        check(id != wall || round >= 24 + 12, "a wall that is not drawn is kept for a while");
+        wall = id == wall ? std::nullopt : wall;
+      }
+      check(tracker.endFrame(round, view).empty(), "a round is judged once");
+      check(round != 20 || (wall && tracker.getPlaceCount() == 2), "the wall and the open door count");
+    }
+    check(others == 0, "what follows the camera, moves, or was seen from one point only does not count");
+    check(removedDoors == 1 && removedOthers == 0 && !wall && tracker.getPlaceCount() == 1, "only the open door is left");
+
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    check(!tracker.removeFarthest(camera, 100.0f), "nothing is farther than the limit");
+    check(tracker.removeFarthest(camera, 1.0f).has_value() && tracker.getPlaceCount() == 0, "the farthest place is removed");
+    const float moved[3] = { 1.0f, 0.0f, 0.0f };
+    tracker.report(kWall, 41, makeBounds(0.0f, 0.0f, 8.0f), camera);
+    const auto first = tracker.report(kWall, 42, makeBounds(0.0f, 0.0f, 8.0f), moved);
+    check(first.has_value(), "a place counts again after it was removed");
+    tracker.reject(first.value_or(0), 42);
+    check(!tracker.report(kWall, 43, makeBounds(0.0f, 0.0f, 8.0f), moved) && tracker.getPlaceCount() == 0, "a rejected place pauses");
+    check(tracker.report(kWall, 62, makeBounds(0.0f, 0.0f, 8.0f), moved).has_value(), "a rejected place is tried again");
+    Bounds infinite = makeBounds(0.0f, 0.0f, 0.0f);
+    infinite.min[0] = INFINITY;
+    check(!tracker.report(kWall, 63, infinite, moved), "empty bounds are no place");
+  }
+
+  void testTransformTriangles() {
+    std::vector<Triangle> triangles(1);
+    triangles[0] = {};
+    triangles[0].corner[0] = 1.0f;
+    triangles[0].edge1[0] = 2.0f;
+    triangles[0].edge2[1] = 3.0f;
+    // A quarter turn around z and a step along x.
+    Transform transform;
+    transform.rows[0][0] = 0.0f;
+    transform.rows[1][1] = 0.0f;
+    transform.rows[0][1] = -1.0f;
+    transform.rows[0][3] = 10.0f;
+    transform.rows[1][0] = 1.0f;
+    transform.rows[2][2] = 1.0f;
+    const Bounds bounds = transformTriangles(triangles, transform);
+    check(bounds.min[0] == 7.0f && bounds.max[0] == 10.0f && bounds.min[1] == 1.0f && bounds.max[1] == 3.0f, "bounds follow the moved corners");
+    check(triangles[0].corner[1] == 1.0f && triangles[0].edge1[1] == 2.0f && triangles[0].edge2[0] == -3.0f, "edges are turned, not moved");
+    transform.rows[0][3] = INFINITY;
+    check(transformTriangles(triangles, transform).isEmpty(), "infinite positions give empty bounds");
+  }
+}
+
 int main() {
   testAllocator();
   testTransforms();
@@ -385,6 +468,8 @@ int main() {
   testTexcoords();
   testScene();
   testReadTriangles();
+  testTransformTriangles();
+  testPlaceTracker();
   std::printf("%d checks failed\n", s_failures);
   return s_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

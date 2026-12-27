@@ -1,11 +1,13 @@
 // Plays a small D3D9 game with the fixed function pipeline and checks that the renderer adds traced light to its picture.
 // The game draws a floor and a box with sunlight, but no shadow. The traced light has to add the shadow and nothing else.
-// Usage: software_game_test.exe <path of the renderer's d3d9.dll> <picture to write (bmp)>
+// Usage: software_game_test.exe <path of the renderer's d3d9.dll> <picture to write (bmp)> [shader]
+// With "shader", a vertex shader places and lights everything.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
+#include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cmath>
@@ -41,7 +43,6 @@ namespace {
     uint32_t triangleCount = 0;
   };
 
-  constexpr Vec3 kEye = { 0.0f, 8.0f, -14.0f };
   constexpr Vec3 kSunlightDirection = { 0.5f, -1.0f, 0.3f };
 
   Vec3 operator-(const Vec3& a, const Vec3& b) {
@@ -61,15 +62,28 @@ namespace {
     return { a.x / length, a.y / length, a.z / length };
   }
 
+  D3DMATRIX multiply(const D3DMATRIX& a, const D3DMATRIX& b) {
+    D3DMATRIX result = {};
+    for (uint32_t row = 0; row < 4; row++) {
+      for (uint32_t column = 0; column < 4; column++) {
+        for (uint32_t i = 0; i < 4; i++) {
+          result.m[row][column] += a.m[row][i] * b.m[i][column];
+        }
+      }
+    }
+    return result;
+  }
+
   struct Camera {
-    Vec3 forward = normalize(Vec3 { 0.0f, 0.0f, 0.0f } - kEye);
+    Vec3 eye;
+    Vec3 forward = normalize(Vec3 { 0.0f, 0.0f, 0.0f } - eye);
     Vec3 right = normalize(cross({ 0.0f, 1.0f, 0.0f }, forward));
     Vec3 up = cross(forward, right);
     float scale = 1.0f / std::tan(0.5f);
 
     D3DMATRIX getView() const {
       return { { { right.x, up.x, forward.x, 0.0f, right.y, up.y, forward.y, 0.0f, right.z, up.z, forward.z, 0.0f,
-                   -dot(right, kEye), -dot(up, kEye), -dot(forward, kEye), 1.0f } } };
+                   -dot(right, eye), -dot(up, eye), -dot(forward, eye), 1.0f } } };
     }
 
     D3DMATRIX getProjection() const {
@@ -81,7 +95,7 @@ namespace {
 
     // Average linear brightness of the pixels around a point of the world.
     float getBrightness(const Picture& picture, const Vec3& point) const {
-      const Vec3 offset = point - kEye;
+      const Vec3 offset = point - eye;
       const float depth = dot(offset, forward);
       const int32_t x = std::lround((dot(offset, right) * scale * kHeight / kWidth / depth * 0.5f + 0.5f) * kWidth);
       const int32_t y = std::lround((0.5f - dot(offset, up) * scale / depth * 0.5f) * kHeight);
@@ -160,6 +174,37 @@ namespace {
     }
     copy->UnlockRect();
     return true;
+  }
+
+  // The matrix comes in four constants, one for each output component. The box is placed by the matrix alone.
+  constexpr char kVertexShader[] = R"(
+    float4x4 toClip : register(c0);
+    float3 toSun : register(c4);
+    struct Output { float4 position : POSITION; float4 color : COLOR0; float2 uv : TEXCOORD0; };
+    Output main(float3 position : POSITION, float3 normal : NORMAL, float2 uv : TEXCOORD0) {
+      Output output;
+      output.position = mul(float4(position, 1), toClip);
+      output.color = float4(float3(0.25, 0.28, 0.31) + float3(0.8, 0.75, 0.7) * saturate(dot(normal, toSun)), 1);
+      output.uv = uv;
+      return output;
+    })";
+
+  IDirect3DVertexShader9* createVertexShader(IDirect3DDevice9* device) {
+    const HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
+    const auto compile = compiler == nullptr ? nullptr
+      : reinterpret_cast<decltype(&D3DCompile)>(reinterpret_cast<void*>(GetProcAddress(compiler, "D3DCompile")));
+    if (compile == nullptr) {
+      return nullptr;
+    }
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    IDirect3DVertexShader9* shader = nullptr;
+    if (SUCCEEDED(compile(kVertexShader, sizeof(kVertexShader) - 1, nullptr, nullptr, nullptr, "main", "vs_2_0", 0, 0, &code, &errors))) {
+      device->CreateVertexShader(static_cast<const DWORD*>(code->GetBufferPointer()), &shader);
+    } else if (errors != nullptr) {
+      std::printf("%s\n", static_cast<const char*>(errors->GetBufferPointer()));
+    }
+    return shader;
   }
 
   // The picture of the game on the left, the one with traced light on the right.
@@ -246,7 +291,14 @@ int main(int argc, char** argv) {
   IDirect3DSurface9* copy = nullptr;
   device->CreateOffscreenPlainSurface(kWidth, kHeight, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, nullptr);
 
-  const Camera camera;
+  const bool usesShader = argc > 3 && std::strcmp(argv[3], "shader") == 0;
+  IDirect3DVertexShader9* shader = usesShader ? createVertexShader(device) : nullptr;
+  if (usesShader && shader == nullptr) {
+    std::puts("cannot create the vertex shader");
+    return 2;
+  }
+
+  Camera camera = {};
   Picture game;
   Picture traced;
   const DWORD start = GetTickCount();
@@ -259,6 +311,8 @@ int main(int argc, char** argv) {
     }
     device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xff90b0e0, 1.0f, 0);
     device->BeginScene();
+    // The camera moves, because geometry out of vertex shaders is only trusted when it stays in place meanwhile.
+    camera = Camera { { 0.02f * frame - 0.9f, 8.0f, -14.0f } };
     const D3DMATRIX world = { { { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f } } };
     const D3DMATRIX view = camera.getView();
     const D3DMATRIX projection = camera.getProjection();
@@ -283,6 +337,18 @@ int main(int argc, char** argv) {
     device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     device->SetTexture(0, texture);
     device->SetFVF(D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1);
+    if (usesShader) {
+      const D3DMATRIX toClip = multiply(view, projection);
+      D3DMATRIX columns;
+      for (uint32_t i = 0; i < 16; i++) {
+        columns.m[i / 4][i % 4] = toClip.m[i % 4][i / 4];
+      }
+      const Vec3 toSun = normalize({ -kSunlightDirection.x, -kSunlightDirection.y, -kSunlightDirection.z });
+      const float sunConstant[4] = { toSun.x, toSun.y, toSun.z, 0.0f };
+      device->SetVertexShader(shader);
+      device->SetVertexShaderConstantF(0, &columns.m[0][0], 4);
+      device->SetVertexShaderConstantF(4, sunConstant, 1);
+    }
     for (const Mesh* mesh : { &floor, &box }) {
       device->SetStreamSource(0, mesh->vertices, 0, sizeof(Vertex));
       device->SetIndices(mesh->indices);

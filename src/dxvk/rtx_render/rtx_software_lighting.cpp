@@ -130,9 +130,18 @@ namespace dxvk {
       return result;
     }
 
+    // Returns false for draws without triangles.
+    bool getTopology(const VkPrimitiveTopology topology, softwareRt::DrawSource::Topology& result) {
+      switch (topology) {
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: result = softwareRt::DrawSource::Topology::List; return true;
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: result = softwareRt::DrawSource::Topology::Strip; return true;
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: result = softwareRt::DrawSource::Topology::Fan; return true;
+      default: return false;
+      }
+    }
+
     // Reads a draw whose buffers the CPU can see. The result is empty for other draws.
     std::vector<softwareRt::Triangle> readDraw(const RasterGeometry& geometry) {
-      using Topology = softwareRt::DrawSource::Topology;
       const RasterBuffer& positions = geometry.positionBuffer;
       if (!positions.defined() || positions.mapPtr() == nullptr || positions.length() <= positions.offsetFromSlice()
           || (positions.vertexFormat() != VK_FORMAT_R32G32B32_SFLOAT && positions.vertexFormat() != VK_FORMAT_R32G32B32A32_SFLOAT)) {
@@ -140,11 +149,8 @@ namespace dxvk {
       }
 
       softwareRt::DrawSource source;
-      switch (geometry.topology) {
-      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: source.topology = Topology::List; break;
-      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: source.topology = Topology::Strip; break;
-      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: source.topology = Topology::Fan; break;
-      default: return {};
+      if (!getTopology(geometry.topology, source.topology)) {
+        return {};
       }
       source.positions = positions.mapPtr(positions.offsetFromSlice());
       source.positionSize = positions.length() - positions.offsetFromSlice();
@@ -197,6 +203,8 @@ namespace dxvk {
     m_materialBuffer = nullptr;
     m_exposureBuffer = nullptr;
     m_pendingMaterials.clear();
+    m_capturedDraws.clear();
+    m_capturedFrames = {};
     for (uint32_t i = 0; i < 2; i++) {
       m_lighting[i].reset();
       m_surface[i].reset();
@@ -224,16 +232,20 @@ namespace dxvk {
   }
 
   bool SoftwareLighting::setMesh(const uint64_t id, softwareRt::Mesh&& mesh) {
-    if (!m_scene) {
-      // Leaves hold up to four triangles, and trees of real meshes stay well below one node for two triangles.
-      m_scene.emplace(std::max(maxTriangles(), 1024u), std::max(maxTriangles(), 1024u) * 3 / 4);
-    }
+    createScene();
     if (!m_scene->setMesh(id, std::move(mesh))) {
       ONCE(Logger::warn(str::format("[RTX info] Software ray tracing: the scene is full at ", m_scene->getTriangleCount(),
                                     " triangles, so some meshes are missing. rtx.softwareLighting.maxTriangles raises the limit.")));
       return false;
     }
     return true;
+  }
+
+  void SoftwareLighting::createScene() {
+    if (!m_scene) {
+      // Leaves hold up to four triangles, and trees of real meshes stay well below one node for two triangles.
+      m_scene.emplace(std::max(maxTriangles(), 1024u), std::max(maxTriangles(), 1024u) * 3 / 4);
+    }
   }
 
   void SoftwareLighting::removeMesh(const uint64_t id) {
@@ -297,13 +309,18 @@ namespace dxvk {
     // What does not cover a surface completely, moves with bones or lies on another surface stays part of the game's picture
     // only. As a solid mesh it would cast wrong shadows.
     const LegacyMaterialData& material = draw.getMaterialData();
-    const bool isLeftOut = draw.usesVertexShader || draw.isDrawingToRaytracedRenderTarget || !draw.zWriteEnable
+    const bool isLeftOut = (draw.usesVertexShader && draw.softwareCaptureRound == 0) || draw.isDrawingToRaytracedRenderTarget || !draw.zWriteEnable
       || material.blendMode.enableBlending || material.alphaTestEnabled || draw.getSkinningState().numBones > 0
       || draw.cameraType != CameraType::Main
       || draw.testCategoryFlags(InstanceCategories::Sky, InstanceCategories::Ignore, InstanceCategories::Hidden,
                                 InstanceCategories::WorldUI, InstanceCategories::WorldMatte, InstanceCategories::Particle,
                                 InstanceCategories::Beam, InstanceCategories::DecalStatic, InstanceCategories::DecalDynamic);
     if (isLeftOut) {
+      return;
+    }
+
+    if (draw.usesVertexShader) {
+      addCapturedDraw(draw);
       return;
     }
 
@@ -377,6 +394,144 @@ namespace dxvk {
         mesh.isRejected = false;
       }
     }
+  }
+
+  void SoftwareLighting::addCapturedDraw(const DrawCallState& draw) {
+    const RasterGeometry& geometry = draw.getGeometryData();
+    const RasterBuffer& vertices = geometry.positionBuffer;
+    const RasterBuffer& indices = geometry.indexBuffer;
+    m_captureRound = draw.softwareCaptureRound;
+    const VkDeviceSize size = VkDeviceSize(geometry.vertexCount) * vertices.stride();
+    softwareRt::DrawSource::Topology topology;
+    if (!vertices.defined() || size == 0 || size > vertices.length() || m_capturedSize + size > kCapturedFrameSize
+        || !getTopology(geometry.topology, topology)) {
+      return;
+    }
+
+    createScene();
+    CapturedDraw captured = {};
+    if (geometry.indexCount > 0) {
+      captured.indexType = indices.indexType();
+      const size_t indexSize = size_t(geometry.indexCount) * (captured.indexType == VK_INDEX_TYPE_UINT32 ? sizeof(uint32_t) : sizeof(uint16_t));
+      if (!indices.defined() || indices.mapPtr() == nullptr || indices.offsetFromSlice() + indexSize > indices.length()) {
+        return;
+      }
+      const uint8_t* data = static_cast<const uint8_t*>(indices.mapPtr(indices.offsetFromSlice()));
+      captured.indices.assign(data, data + indexSize);
+    }
+    // The constants of the shader are not part of the shape, because they change with the camera.
+    const uint64_t shape[3] = { geometry.hashes[HashComponents::VertexPosition], geometry.hashes[HashComponents::Indices], geometry.vertexCount };
+    captured.shape = XXH3_64bits(shape, sizeof(shape));
+    captured.round = draw.softwareCaptureRound;
+    captured.material = getGameMaterial(draw);
+    captured.topology = geometry.topology;
+    captured.vertexCount = geometry.vertexCount;
+    captured.stride = vertices.stride();
+    captured.indexCount = geometry.indexCount;
+    captured.objectToWorld = toSoftwareTransform(draw.getTransformData().objectToWorld);
+    captured.vertices = DxvkBufferSlice(vertices.buffer(), vertices.offset(), size);
+    captured.offset = m_capturedSize;
+    m_capturedSize += size;
+    m_capturedDraws.push_back(std::move(captured));
+  }
+
+  void SoftwareLighting::copyCapturedDraws(const Rc<DxvkContext>& ctx) {
+    if (m_capturedDraws.empty()) {
+      return;
+    }
+    const auto frame = std::find_if(m_capturedFrames.begin(), m_capturedFrames.end(), [](const CapturedFrame& candidate) {
+      return candidate.draws.empty();
+    });
+    if (frame == m_capturedFrames.end()) {
+      return;
+    }
+    if (frame->buffer == nullptr) {
+      DxvkBufferCreateInfo info;
+      info.size = kCapturedFrameSize;
+      info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+      info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+      frame->buffer = m_device->createBuffer(info, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                             DxvkMemoryStats::Category::RTXBuffer, "software lighting captured vertices");
+    }
+    ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (CapturedDraw& draw : m_capturedDraws) {
+      ctx->copyBuffer(frame->buffer, draw.offset, draw.vertices.buffer(), draw.vertices.offset(), draw.vertices.length());
+      draw.vertices = DxvkBufferSlice();
+    }
+    frame->draws = std::move(m_capturedDraws);
+    frame->cameraPosition = m_camera->position;
+    frame->frame = m_gameFrame;
+    m_capturedDraws.clear();
+  }
+
+  void SoftwareLighting::readCapturedDraws() {
+    for (CapturedFrame& frame : m_capturedFrames) {
+      if (frame.draws.empty() || frame.frame == m_gameFrame || frame.buffer->isInUse(DxvkAccess::Read)) {
+        continue;
+      }
+      ScopedCpuProfileZone();
+      const float cameraPosition[3] = { frame.cameraPosition.x, frame.cameraPosition.y, frame.cameraPosition.z };
+      // Draws beyond the limit come again in the next round.
+      for (size_t i = 0; i < frame.draws.size() && m_newGameTriangles < kMaxNewTrianglesPerFrame; i++) {
+        const CapturedDraw& draw = frame.draws[i];
+        softwareRt::DrawSource source;
+        getTopology(draw.topology, source.topology);
+        source.positions = frame.buffer->mapPtr(draw.offset);
+        source.positionSize = size_t(draw.vertexCount) * draw.stride;
+        source.stride = draw.stride;
+        source.vertexCount = draw.vertexCount;
+        source.indices = draw.indices.empty() ? nullptr : draw.indices.data();
+        source.indexSize = draw.indices.size();
+        source.indexCount = draw.indexCount;
+        source.hasWideIndices = draw.indexType == VK_INDEX_TYPE_UINT32;
+        std::vector<softwareRt::Triangle> triangles = softwareRt::readTriangles(source);
+        const softwareRt::Bounds bounds = softwareRt::transformTriangles(triangles, draw.objectToWorld);
+        if (const auto place = m_places.report(draw.shape, draw.round, bounds, cameraPosition)) {
+          m_newGameTriangles += static_cast<uint32_t>(triangles.size());
+          const Vector3 middle((bounds.min[0] + bounds.max[0]) * 0.5f, (bounds.min[1] + bounds.max[1]) * 0.5f, (bounds.min[2] + bounds.max[2]) * 0.5f);
+          addPlace(draw, *place, std::move(triangles), length(middle - frame.cameraPosition), frame.cameraPosition);
+        }
+      }
+      frame.draws.clear();
+    }
+
+    if (m_captureRound == 0) {
+      return;
+    }
+    softwareRt::PlaceTracker::View view;
+    for (uint32_t i = 0; i < 4; i++) {
+      view.clipX[i] = m_camera->clipX[i];
+      view.clipY[i] = m_camera->clipY[i];
+      view.clipW[i] = m_camera->clipW[i];
+    }
+    for (const uint64_t place : m_places.endFrame(m_captureRound, view)) {
+      removePlace(place);
+    }
+  }
+
+  void SoftwareLighting::addPlace(const CapturedDraw& draw, const uint64_t place, std::vector<softwareRt::Triangle>&& triangles,
+                                  const float distance, const Vector3& cameraPosition) {
+    // Nearer geometry matters more, so it takes the space of what is farther away.
+    const uint32_t limit = std::max(maxTriangles(), 1024u);
+    const float camera[3] = { cameraPosition.x, cameraPosition.y, cameraPosition.z };
+    while (m_scene->getTriangleCount() + triangles.size() > limit) {
+      const auto farthest = m_places.removeFarthest(camera, distance);
+      if (!farthest) {
+        break;
+      }
+      removePlace(*farthest);
+    }
+    if (triangles.empty() || !setMesh(place, softwareRt::buildMesh(triangles))) {
+      m_places.reject(place, draw.round);
+      return;
+    }
+    m_scene->setInstance(place, place, softwareRt::Transform(), draw.material);
+  }
+
+  void SoftwareLighting::removePlace(const uint64_t place) {
+    m_scene->removeInstance(place);
+    m_scene->removeMesh(place);
   }
 
   void SoftwareLighting::averageMaterials(const Rc<DxvkContext>& ctx) {
@@ -638,7 +793,8 @@ namespace dxvk {
   }
 
   bool SoftwareLighting::dispatch(RtxContext* rtxContext, const Rc<DxvkImage>& targetImage) {
-    if (!m_camera || !m_scene || targetImage == nullptr || (m_isGameCamera && m_gameInstanceCount == 0)) {
+    if (!m_camera || !m_scene || targetImage == nullptr
+        || (m_isGameCamera && m_gameInstanceCount == 0 && m_capturedDraws.empty() && m_places.getPlaceCount() == 0)) {
       endFrame();
       return false;
     }
@@ -664,6 +820,10 @@ namespace dxvk {
       createImages(ctx, extent);
     }
 
+    if (m_isGameCamera) {
+      readCapturedDraws();
+      copyCapturedDraws(ctx);
+    }
     m_frame++;
     uploadScene(ctx);
     uploadConstants(ctx, !isResized && m_previousCamera.has_value());
@@ -798,6 +958,8 @@ namespace dxvk {
     }
     m_newGameTriangles = 0;
     m_gameInstanceCount = 0;
+    m_capturedDraws.clear();
+    m_capturedSize = 0;
     m_gameFrame++;
     removeUnusedGameMeshes();
     m_frameLights.clear();

@@ -5,6 +5,7 @@
 #include "rtx_options.h"
 #include "rtx_resources.h"
 #include "rtx_software_lighting_api.h"
+#include "rtx_software_capture.h"
 #include "rtx_software_scene.h"
 
 #include <array>
@@ -110,14 +111,45 @@ namespace dxvk {
       Rc<DxvkImageView> view;
     };
 
+    // A draw whose vertices come from a vertex shader.
+    struct CapturedDraw {
+      uint64_t shape;
+      uint32_t round;
+      uint32_t material;
+      VkPrimitiveTopology topology;
+      uint32_t vertexCount;
+      uint32_t stride;
+      uint32_t indexCount;
+      VkIndexType indexType;
+      std::vector<uint8_t> indices;
+      softwareRt::Transform objectToWorld;
+      DxvkBufferSlice vertices;
+      VkDeviceSize offset;
+    };
+
+    // The vertices of a frame on their way to the CPU.
+    struct CapturedFrame {
+      Rc<DxvkBuffer> buffer;
+      std::vector<CapturedDraw> draws;
+      Vector3 cameraPosition;
+      uint32_t frame = 0;
+    };
+
     static constexpr uint32_t kReadbackCount = 3;
+    static constexpr VkDeviceSize kCapturedFrameSize = 4 << 20;
     // Building trees for more triangles than this takes too long for one frame, so the rest waits for the next ones.
     static constexpr uint32_t kMaxNewTrianglesPerFrame = 30000;
 
     void createBuffers();
     void createImages(Rc<DxvkContext> ctx, const VkExtent3D& extent);
+    void createScene();
     uint32_t getGameMaterial(const DrawCallState& draw);
     void removeUnusedGameMeshes();
+    void addCapturedDraw(const DrawCallState& draw);
+    void copyCapturedDraws(const Rc<DxvkContext>& ctx);
+    void readCapturedDraws();
+    void addPlace(const CapturedDraw& draw, uint64_t place, std::vector<softwareRt::Triangle>&& triangles, float distance, const Vector3& cameraPosition);
+    void removePlace(uint64_t place);
     void averageMaterials(const Rc<DxvkContext>& ctx);
     void relight(const Rc<DxvkContext>& ctx, const Rc<DxvkImageView>& lighting, uint32_t current, const Rc<DxvkImage>& targetImage);
     void uploadScene(const Rc<DxvkContext>& ctx);
@@ -143,6 +175,11 @@ namespace dxvk {
     std::unordered_map<uint64_t, Light> m_newGameLights;
     uint32_t m_newGameTriangles = 0;
     uint32_t m_gameInstanceCount = 0;
+    softwareRt::PlaceTracker m_places;
+    std::vector<CapturedDraw> m_capturedDraws;
+    VkDeviceSize m_capturedSize = 0;
+    uint32_t m_captureRound = 0;
+    std::array<CapturedFrame, kReadbackCount + 1> m_capturedFrames;
     // Counts frames of the game, while m_frame only counts traced ones.
     uint32_t m_gameFrame = 1;
 

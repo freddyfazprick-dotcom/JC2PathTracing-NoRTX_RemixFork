@@ -876,6 +876,9 @@ struct DrawCallState {
   // Uses programmamble VS/PS
   bool usesVertexShader = false, usesPixelShader = false;
 
+  // The round of the software path tracer in which the results of the vertex shader were captured for it, or zero.
+  uint32_t softwareCaptureRound = 0;
+
   // Contains valid values only if usesVertex/PixelShader is set
   DxsoProgramInfo programmableVertexShaderInfo;
   DxsoProgramInfo programmablePixelShaderInfo;

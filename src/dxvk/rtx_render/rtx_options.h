@@ -1364,7 +1364,12 @@ namespace dxvk {
     struct SoftwareCapture {
       RTX_OPTION("rtx.softwareLighting", bool, captureDraws, true,
                  "Whether draws of a D3D9 game are traced on a GPU without ray tracing hardware. The game keeps drawing its picture, which then gets the traced light.\n"
-                 "Solid geometry of the fixed function pipeline is traced. Draws with vertex shaders only stay in the game's picture.");
+                 "Only solid geometry is traced. The rest stays in the game's picture.");
+      RTX_OPTION("rtx.softwareLighting", bool, captureVertexShaders, true,
+                 "Whether draws with vertex shaders are traced too. Their positions are read back from the GPU, so only geometry that does not move can be used.\n"
+                 "Needs rtx.useVertexCapture and a game that tells D3D9 its view and projection matrices.");
+      RTX_OPTION("rtx.softwareLighting", int, capturedDrawsPerFrame, 64,
+                 "How many draws with vertex shaders are captured per frame, from 1 to 1024. More finds the world sooner, but takes more memory and time.");
     };
 
     struct Automation {

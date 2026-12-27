@@ -223,6 +223,11 @@ namespace dxvk {
 
     int m_activeOcclusionQueries = 0;
 
+    // The software path tracer looks at the draws with vertex shaders in rounds, some of them in each frame.
+    uint32_t m_softwareCaptureRound = 1;
+    uint32_t m_softwareCaptureStart = 0;
+    uint32_t m_softwareCaptureDrawCount = 0;
+
     Rc<DxvkBuffer> m_vsVertexCaptureData;
 
     fast_unordered_cache<Rc<DxvkSampler>> m_samplerCache;
@@ -261,6 +266,7 @@ namespace dxvk {
     DxvkBufferSlice processIndexBuffer(const uint32_t indexCount, const uint32_t startIndex, const IndexContext& indexCtx, uint32_t& minIndex, uint32_t& maxIndex);
 
     void prepareVertexCapture(const int vertexIndexOffset);
+    bool isTurnOfSoftwareCapture();
 
     // Returns the RasterGeometry buffer that processVertices fills from the element.
     // Returns null when the element is not used for ray tracing.

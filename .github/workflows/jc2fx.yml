@@ -112,7 +112,11 @@ jobs:
         "renderer of run $($run.databaseId), commit $($run.headSha)"
         gh run download $run.databaseId --name remix-release --dir release
         $trex = Get-ChildItem release -Recurse -Directory -Force -Filter .trex | Select-Object -First 1
+        # JC2Remix.exe loads the renderer itself, so it needs neither the bridge nor what only works with RTX hardware.
+        Get-ChildItem $trex.FullName -Force | Where-Object Name -match '\.(pdb|lib|exp|exe)$|^(nvngx_|nvrtc)' | Remove-Item
         Copy-Item $trex.FullName out/remix/.trex -Recurse -Force
+        New-Item -ItemType Directory pack | Out-Null
+        Copy-Item out/remix pack/remix -Recurse -Force
         Get-ChildItem out/remix/.trex -Force | Select-Object Name, Length | Format-Table
         $has = Select-String -Path out/remix/.trex/d3d9.dll -Pattern remixinternal_ReadSoftwareLighting -SimpleMatch -Quiet
         if (-not $has) { "::notice::The newest build has no software path tracer yet, so it is not tested." }
@@ -137,6 +141,15 @@ jobs:
         $code = $LASTEXITCODE
         Get-Content out/remix/logs/JC2Remix.log -ErrorAction SilentlyContinue
         exit $code
+    - name: Upload the tested remix folder
+      if: steps.renderer.outputs.ready == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: jc2-remix-folder
+        path: pack
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: 90
     - name: Upload what it did
       if: always()
       uses: actions/upload-artifact@v7

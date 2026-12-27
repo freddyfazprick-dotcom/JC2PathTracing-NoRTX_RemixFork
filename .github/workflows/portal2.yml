@@ -2,7 +2,7 @@ name: Portal 2 checks
 
 on:
   push:
-    paths: [ 'portal2/**', 'src/dxvk/dxvk_software_rt.h', 'tests/software_rt_test.cpp', 'src/dxvk/rtx_render/rtx_software_scene.*', 'tests/software_scene_test.cpp', '.github/workflows/portal2.yml' ]
+    paths: [ 'portal2/**', 'src/dxvk/dxvk_software_rt.h', 'tests/software_rt_test.cpp', 'src/dxvk/rtx_render/rtx_software_scene.*', 'src/dxvk/rtx_render/rtx_software_capture.*', 'tests/software_scene_test.cpp', '.github/workflows/portal2.yml' ]
   workflow_dispatch:
 
 permissions:
@@ -19,7 +19,7 @@ jobs:
         git submodule update --init --depth 1 include/vulkan
         g++ -std=c++17 -Wall -Wextra -Werror -Iinclude/vulkan/include -Isrc/dxvk tests/software_rt_test.cpp -o /tmp/software_rt_test
         /tmp/software_rt_test
-        g++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover -Isrc/dxvk/rtx_render tests/software_scene_test.cpp src/dxvk/rtx_render/rtx_software_scene.cpp -o /tmp/software_scene_test
+        g++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover -Isrc/dxvk/rtx_render tests/software_scene_test.cpp src/dxvk/rtx_render/rtx_software_scene.cpp src/dxvk/rtx_render/rtx_software_capture.cpp -o /tmp/software_scene_test
         /tmp/software_scene_test
 
     - name: Texture tool

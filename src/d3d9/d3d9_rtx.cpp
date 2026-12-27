@@ -689,9 +689,12 @@ namespace dxvk {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 
-    // The software path tracer reads positions on the CPU, where the results of vertex shaders are not available.
+    m_activeDrawCallState.softwareCaptureRound = 0;
     if (!RtxOptions::shouldRaytrace() && m_parent->UseProgrammableVS()) {
-      return PrepareDrawFlag::PreserveDrawCallAndItsState;
+      if (!isTurnOfSoftwareCapture()) {
+        return PrepareDrawFlag::PreserveDrawCallAndItsState;
+      }
+      m_activeDrawCallState.softwareCaptureRound = m_softwareCaptureRound;
     }
 
     m_forceGeometryCopy = RtxOptions::useBuffersDirectly() == false;
@@ -845,6 +848,18 @@ namespace dxvk {
       PrepareDrawFlag::CommitToRayTracing |
       (m_activeDrawCallState.testCategoryFlags(CATEGORIES_REQUIRE_DRAW_CALL_STATE) ? PrepareDrawFlag::ApplyDrawState : 0) |
       (preserveOriginalDraw ? PrepareDrawFlag::PreserveDrawCallAndItsState : 0);
+  }
+
+  bool D3D9Rtx::isTurnOfSoftwareCapture() {
+    const auto& renderStates = d3d9State().renderStates;
+    const bool isSolid = renderStates[D3DRS_ZENABLE] != D3DZB_FALSE && renderStates[D3DRS_ZWRITEENABLE]
+      && !renderStates[D3DRS_ALPHABLENDENABLE] && !renderStates[D3DRS_ALPHATESTENABLE];
+    if (!isSolid || !useVertexCapture() || !RtxOptions::SoftwareCapture::captureVertexShaders()) {
+      return false;
+    }
+    const uint32_t index = m_softwareCaptureDrawCount++;
+    return index >= m_softwareCaptureStart
+      && index - m_softwareCaptureStart < static_cast<uint32_t>(std::clamp(RtxOptions::SoftwareCapture::capturedDrawsPerFrame(), 1, 1024));
   }
 
   void D3D9Rtx::triggerInjectRTX() {
@@ -1427,6 +1442,13 @@ namespace dxvk {
     // Reset for the next frame
     m_rtxInjectTriggered = false;
     m_drawCallID = 0;
+    m_softwareCaptureStart += std::clamp(RtxOptions::SoftwareCapture::capturedDrawsPerFrame(), 1, 1024);
+    if (m_softwareCaptureStart >= m_softwareCaptureDrawCount) {
+      m_softwareCaptureStart = 0;
+      // Without draws, a menu or a loading screen for example, nothing can be missing.
+      m_softwareCaptureRound += m_softwareCaptureDrawCount > 0 ? 1 : 0;
+    }
+    m_softwareCaptureDrawCount = 0;
     m_seenCameraPositionsPrev = std::move(m_seenCameraPositions);
 
     m_stagedBones.clear();

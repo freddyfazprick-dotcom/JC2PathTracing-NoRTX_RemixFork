@@ -366,6 +366,8 @@ dxvk_src = files([
   'rtx_render/rtx_sky_compositor.cpp',
   'rtx_render/rtx_sky_compositor.h',
   'rtx_render/rtx_sky_utils.h',
+  'rtx_render/rtx_software_capture.cpp',
+  'rtx_render/rtx_software_capture.h',
   'rtx_render/rtx_software_lighting.cpp',
   'rtx_render/rtx_software_lighting.h',
   'rtx_render/rtx_software_lighting_api.h',

@@ -1162,6 +1162,10 @@ namespace dxvk {
 
       if (RtxOptions::shouldCaptureForSoftwareLighting()) {
         getCommonObjects()->metaSoftwareLighting().addGameDraw(drawCallState);
+        if (drawCallState.softwareCaptureRound != 0) {
+          // Later draws must not write over the captured vertices.
+          bindResourceBuffer(getVertexCaptureBufferSlot(), DxvkBufferSlice());
+        }
         return;
       }
 
