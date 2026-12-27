@@ -305,7 +305,7 @@ namespace dxvk {
 
     RTX_OPTION_ENV("rtx", bool, softwareRt, false, "DXVK_SOFTWARE_RT",
                    "Runs without ray tracing hardware even if the GPU has it, to test the software path. Read once, when the game starts.\n"
-                   "GPUs without ray tracing hardware always use the software path. It shows the game's own picture for now, without path tracing.");
+                   "GPUs without ray tracing hardware always use the software path, which rtx.softwareLighting sets up.");
 
     RTX_OPTION("rtx", float, sceneScale, 1, "Defines the ratio of rendering unit (1cm) to game unit, i.e. sceneScale = 1cm / GameUnit.");
     RTX_OPTION("rtx", bool, zUp, false, "Indicates that the Z axis is the \"upward\" axis in the world when true, otherwise the Y axis when false.");

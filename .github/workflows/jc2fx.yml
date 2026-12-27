@@ -108,9 +108,10 @@ jobs:
       id: renderer
       shell: pwsh
       run: |
-        $run = gh run list --workflow build.yml --branch main --status success --limit 1 --json databaseId,headSha | ConvertFrom-Json
-        "renderer of run $($run.databaseId), commit $($run.headSha)"
-        gh run download $run.databaseId --name remix-release --dir release
+        $artifact = (gh api "repos/$env:GH_REPO/actions/artifacts?name=remix-release&per_page=30" | ConvertFrom-Json).artifacts |
+          Where-Object { $_.workflow_run.head_branch -eq 'main' -and -not $_.expired } | Select-Object -First 1
+        "renderer of run $($artifact.workflow_run.id), commit $($artifact.workflow_run.head_sha)"
+        gh run download $artifact.workflow_run.id --name remix-release --dir release
         $trex = Get-ChildItem release -Recurse -Directory -Force -Filter .trex | Select-Object -First 1
         # JC2Remix.exe loads the renderer itself, so it needs neither the bridge nor what only works with RTX hardware.
         Get-ChildItem $trex.FullName -Force | Where-Object Name -match '\.(pdb|lib|exp|exe)$|^(nvngx_|nvrtc)' | Remove-Item
@@ -140,6 +141,7 @@ jobs:
         tests/remix.exe "$pwd\out\remix" "$pwd\remix.bmp"
         $code = $LASTEXITCODE
         Get-Content out/remix/logs/JC2Remix.log -ErrorAction SilentlyContinue
+        Get-ChildItem out/remix -Recurse -Force -Filter *.log | Select-String "RTX info|err:|warn:" | Select-Object -First 40 | ForEach-Object Line
         exit $code
     - name: Upload the tested remix folder
       if: steps.renderer.outputs.ready == 'true'

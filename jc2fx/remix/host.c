@@ -122,7 +122,7 @@ static int start(const char *name, unsigned long pid)
     /* Remix reads its settings from here. Own changes belong into user.conf, which it reads too and which is left alone. */
     FILE *conf = fopen("rtx.conf", "w"); if (!conf) return fail("remix\\rtx.conf cannot be written");
     fputs("# Written by JC2Remix.exe at every start; put your own settings into user.conf.\n"
-          "rtx.zUp = False\nrtx.sceneScale = 0.01\nrtx.automation.disableBlockingDialogBoxes = True\n"      /* one unit is one metre */
+          "rtx.zUp = False\nrtx.sceneScale = 0.01\nrtx.softwareRt = True\nrtx.automation.disableBlockingDialogBoxes = True\n"      /* one unit is one metre */
           "rtx.softwareLighting.maxTriangles = 480000\nrtx.softwareLighting.height = 2160\n", conf); fclose(conf);       /* as high as the window */
     /* Read by Remix when its library is loaded. The game's picture is not drawn here, so the targets of the hardware path only cost memory. */
     SetEnvironmentVariableA("DXVK_SOFTWARE_LIGHTING_HARDWARE_TARGETS", "0");

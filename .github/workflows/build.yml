@@ -3,7 +3,7 @@ name: Build
 on:
   push:
     branches: [ main ]
-    paths-ignore: [ '**.md', 'jc2fx/**', '.github/workflows/jc2fx.yml' ]
+    paths-ignore: [ '**.md', 'jc2fx/**', '.github/workflows/jc2fx.yml', 'tests/software_*', '.github/workflows/software-lighting.yml' ]
   workflow_dispatch:
 
 permissions:
@@ -67,62 +67,3 @@ jobs:
         path: _output
         if-no-files-found: error
         retention-days: 30
-
-  # A small D3D9 game with the new renderer, on a Vulkan driver without ray tracing.
-  software-lighting:
-    needs: remix
-    runs-on: windows-latest
-    timeout-minutes: 25
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-    - uses: actions/checkout@v6
-      with:
-        sparse-checkout: tests
-    - uses: actions/download-artifact@v7
-      with:
-        name: remix-release
-        path: release
-    - name: Get a Vulkan driver
-      shell: pwsh
-      run: |
-        gh release download --repo pal1000/mesa-dist-win --pattern '*release-msvc.7z' --dir mesa
-        7z x (Get-ChildItem mesa/*.7z)[0].FullName -omesa/out -y | Out-Null
-        Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime-components.zip -OutFile loader.zip
-        Expand-Archive loader.zip loader
-        New-Item -ItemType Directory game | Out-Null
-        Copy-Item (Get-ChildItem loader -Recurse -Filter vulkan-1.dll | Where-Object FullName -match 'x64')[0].FullName game
-        $icd = (Get-ChildItem mesa/out/x64 -Recurse -Filter lvp_icd*.json)[0].FullName
-        New-Item HKLM:\SOFTWARE\Khronos\Vulkan\Drivers -Force | Out-Null
-        New-ItemProperty HKLM:\SOFTWARE\Khronos\Vulkan\Drivers -Name $icd -Value 0 -PropertyType DWord | Out-Null
-    - name: Build the game
-      run: |
-        pip install ziglang==0.17.1
-        python -m ziglang c++ -target x86_64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Werror -o game/game.exe tests/software_game_test.cpp -luser32
-    - name: Play it
-      shell: pwsh
-      working-directory: game
-      run: |
-        "rtx.softwareLighting.height = 180", "rtx.hideSplashMessage = True" | Set-Content rtx.conf
-        $env:DXVK_LOG_PATH = "$pwd"
-        $dll = Resolve-Path ..\release\.trex\d3d9.dll
-        "== fixed function pipeline"
-        .\game.exe $dll game.bmp
-        $code = $LASTEXITCODE
-        "== vertex shader"
-        .\game.exe $dll shader.bmp shader
-        $code = [Math]::Max([Math]::Abs($code), [Math]::Abs($LASTEXITCODE))
-        Get-ChildItem -Recurse -Filter *.log | ForEach-Object { "== $($_.Name)"; Get-Content $_ -Tail 60 }
-        exit $code
-    - name: Upload what it did
-      if: always()
-      uses: actions/upload-artifact@v7
-      with:
-        name: software-lighting-test
-        path: |
-          game/*.bmp
-          game/**/*.log
-          game/**/*.dmp
-        if-no-files-found: ignore
-        retention-days: 7
