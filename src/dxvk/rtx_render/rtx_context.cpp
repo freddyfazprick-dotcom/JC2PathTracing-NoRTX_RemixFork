@@ -568,6 +568,9 @@ namespace dxvk {
     if (!m_rayTracingSupported) {
       ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Raytracing doesn't appear to be supported on this HW.")));
       capturer->reportPendingCaptureBlocked("ray tracing is not supported on this hardware");
+      // The menus work without ray tracing too. Their changes, like opening and closing, only take effect here: without
+      // this the first-use guide stays invisible, while the bridge already keeps all input from the game.
+      RtxOptionManager::applyPendingValues(m_device.ptr(), /* forceOnChange */ false);
       return;
     }
 
