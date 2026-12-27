@@ -23,7 +23,15 @@ RWTexture2D<uint4> SurfaceOutput;
 [[vk::image_format("rgba8")]]
 RWTexture2D<float4> Albedo;
 
+[[vk::binding(SOFTWARE_TRACE_BINDING_MATERIALS)]]
+StructuredBuffer<float4> Materials;
+
 static const float kPi = 3.14159265f;
+
+float3 getAlbedo(SoftwareHit hit)
+{
+  return unpackColor(Triangles[hit.triangleIndex].albedo) * Materials[Instances[hit.instanceIndex].material].xyz;
+}
 
 struct RandomSequence
 {
@@ -180,7 +188,7 @@ float3 traceIndirect(float3 position, float3 normal, float distance, inout Rando
 
     const SoftwareTriangle surface = Triangles[hit.triangleIndex];
     result += throughput * unpackColor(surface.emissive) * surface.emissiveIntensity;
-    throughput *= unpackColor(surface.albedo);
+    throughput *= getAlbedo(hit);
     normal = getHitNormal(hit, direction);
     origin = offsetOrigin(origin + direction * hit.distance, normal, hit.distance);
 
@@ -285,8 +293,7 @@ void main(uint2 pixel : SV_DispatchThreadID)
     lighting.w = lerp(history.w, lighting.w, 1.0f / (min(historyLength, 7.0f) + 1.0f));
   }
 
-  const SoftwareTriangle surface = Triangles[hit.triangleIndex];
   Lighting[pixel] = lighting;
   SurfaceOutput[pixel] = uint4(asuint(hit.distance), packNormal(normal), uint(historyLength + 1.5f), 0);
-  Albedo[pixel] = float4(unpackColor(surface.albedo), 1.0f);
+  Albedo[pixel] = float4(getAlbedo(hit), 1.0f);
 }

@@ -1361,6 +1361,12 @@ namespace dxvk {
     };
 
     // Automation Options
+    struct SoftwareCapture {
+      RTX_OPTION("rtx.softwareLighting", bool, captureDraws, true,
+                 "Whether draws of a D3D9 game are traced on a GPU without ray tracing hardware. The game keeps drawing its picture, which then gets the traced light.\n"
+                 "Solid geometry of the fixed function pipeline is traced. Draws with vertex shaders only stay in the game's picture.");
+    };
+
     struct Automation {
       RTX_OPTION_FLAG_ENV("rtx.automation", bool, disableBlockingDialogBoxes, false, RtxOptionFlags::NoSave, "RTX_AUTOMATION_DISABLE_BLOCKING_DIALOG_BOXES",
                           "Disables various blocking blocking dialog boxes (such as popup windows) requiring user interaction when set to true, otherwise uses default behavior when set to false.\n"
@@ -1552,6 +1558,11 @@ namespace dxvk {
 
     // Whether Remix's own passes, which need ray tracing hardware, draw the picture. The game draws it itself otherwise.
     static bool shouldRaytrace() { return enableRaytracing() && s_isRayTracingHardwareAvailable; }
+    // Whether draws of the game also go to the software path tracer, while the game still draws its picture itself.
+    static bool shouldCaptureForSoftwareLighting() {
+      return enableRaytracing() && !s_isRayTracingHardwareAvailable && SoftwareCapture::captureDraws();
+    }
+    static bool shouldCaptureDraws() { return shouldRaytrace() || shouldCaptureForSoftwareLighting(); }
     static void setIsRayTracingHardwareAvailable(bool isAvailable) { s_isRayTracingHardwareAvailable = isAvailable; }
 
     static bool getIsOpacityMicromapSupported() { return s_instance->opacityMicromap.isSupported; }

@@ -94,6 +94,26 @@ namespace dxvk::softwareRt {
   // `texcoords` is empty or has one entry per triangle.
   Mesh buildMesh(const std::vector<Triangle>& triangles, const std::vector<TriangleTexcoords>& texcoords = {});
 
+  // Vertices and indices as a game draws them.
+  struct DrawSource {
+    enum class Topology : uint8_t { List, Strip, Fan };
+
+    const void* positions = nullptr;
+    // Counts from `positions`, which point at three floats of the first vertex.
+    size_t positionSize = 0;
+    uint32_t stride = 0;
+    uint32_t vertexCount = 0;
+    // Without indices, the vertices are used in their order.
+    const void* indices = nullptr;
+    size_t indexSize = 0;
+    uint32_t indexCount = 0;
+    bool hasWideIndices = false;
+    Topology topology = Topology::List;
+  };
+
+  // White triangles of a draw. Those with an index or a position outside of the buffers are left out.
+  std::vector<Triangle> readTriangles(const DrawSource& source);
+
   // Returns false when the matrix cannot be inverted.
   bool invert(const Transform& transform, Transform& result);
   Bounds transformBounds(const Transform& transform, const Bounds& bounds);

@@ -6,13 +6,19 @@
 
 #include "dxvk_device.h"
 #include "dxvk_scoped_annotation.h"
+#include "rtx_camera.h"
 #include "rtx_context.h"
+#include "rtx_lights.h"
 #include "rtx_shader_manager.h"
 #include "rtx/pass/software_lighting/software_lighting.h"
 
 #include <rtx_shaders/software_trace.h>
 #include <rtx_shaders/software_filter.h>
 #include <rtx_shaders/software_resolve.h>
+#include <rtx_shaders/software_material.h>
+#include <rtx_shaders/software_gain.h>
+#include <rtx_shaders/software_exposure.h>
+#include <rtx_shaders/software_relight.h>
 
 namespace dxvk {
   namespace {
@@ -34,6 +40,7 @@ namespace dxvk {
         RW_TEXTURE2D(SOFTWARE_TRACE_BINDING_LIGHTING_OUTPUT)
         RW_TEXTURE2D(SOFTWARE_TRACE_BINDING_SURFACE_OUTPUT)
         RW_TEXTURE2D(SOFTWARE_TRACE_BINDING_ALBEDO_OUTPUT)
+        STRUCTURED_BUFFER(SOFTWARE_TRACE_BINDING_MATERIALS)
       END_PARAMETER()
     };
 
@@ -62,6 +69,100 @@ namespace dxvk {
         RW_TEXTURE2D(SOFTWARE_RESOLVE_BINDING_IMAGE_OUTPUT)
       END_PARAMETER()
     };
+
+    class SoftwareMaterialShader : public ManagedShader {
+      SHADER_SOURCE(SoftwareMaterialShader, VK_SHADER_STAGE_COMPUTE_BIT, software_material)
+
+      PUSH_CONSTANTS(SoftwareMaterialArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(SOFTWARE_MATERIAL_BINDING_COLOR_INPUT)
+        RW_STRUCTURED_BUFFER(SOFTWARE_MATERIAL_BINDING_MATERIALS_OUTPUT)
+      END_PARAMETER()
+    };
+
+    class SoftwareGainShader : public ManagedShader {
+      SHADER_SOURCE(SoftwareGainShader, VK_SHADER_STAGE_COMPUTE_BIT, software_gain)
+
+      BEGIN_PARAMETER()
+        CONSTANT_BUFFER(SOFTWARE_LIGHTING_BINDING_CONSTANTS)
+        TEXTURE2D(SOFTWARE_GAIN_BINDING_LIGHTING_INPUT)
+        TEXTURE2D(SOFTWARE_GAIN_BINDING_SURFACE_INPUT)
+        TEXTURE2D(SOFTWARE_GAIN_BINDING_ALBEDO_INPUT)
+        TEXTURE2D(SOFTWARE_GAIN_BINDING_GAME_INPUT)
+        RW_TEXTURE2D(SOFTWARE_GAIN_BINDING_GAIN_OUTPUT)
+      END_PARAMETER()
+    };
+
+    class SoftwareExposureShader : public ManagedShader {
+      SHADER_SOURCE(SoftwareExposureShader, VK_SHADER_STAGE_COMPUTE_BIT, software_exposure)
+
+      PUSH_CONSTANTS(SoftwareRelightArgs)
+
+      BEGIN_PARAMETER()
+        CONSTANT_BUFFER(SOFTWARE_LIGHTING_BINDING_CONSTANTS)
+        TEXTURE2D(SOFTWARE_EXPOSURE_BINDING_GAIN_INPUT)
+        RW_STRUCTURED_BUFFER(SOFTWARE_EXPOSURE_BINDING_EXPOSURE_OUTPUT)
+      END_PARAMETER()
+    };
+
+    class SoftwareRelightShader : public ManagedShader {
+      SHADER_SOURCE(SoftwareRelightShader, VK_SHADER_STAGE_COMPUTE_BIT, software_relight)
+
+      PUSH_CONSTANTS(SoftwareRelightArgs)
+
+      BEGIN_PARAMETER()
+        CONSTANT_BUFFER(SOFTWARE_LIGHTING_BINDING_CONSTANTS)
+        TEXTURE2D(SOFTWARE_RELIGHT_BINDING_GAIN_INPUT)
+        TEXTURE2D(SOFTWARE_RELIGHT_BINDING_GAME_INPUT)
+        STRUCTURED_BUFFER(SOFTWARE_RELIGHT_BINDING_EXPOSURE_INPUT)
+        RW_TEXTURE2D(SOFTWARE_RELIGHT_BINDING_IMAGE_OUTPUT)
+      END_PARAMETER()
+    };
+
+    softwareRt::Transform toSoftwareTransform(const Matrix4& matrix) {
+      softwareRt::Transform result;
+      for (uint32_t row = 0; row < 3; row++) {
+        for (uint32_t column = 0; column < 4; column++) {
+          result.rows[row][column] = matrix[column][row];
+        }
+      }
+      return result;
+    }
+
+    // Reads a draw whose buffers the CPU can see. The result is empty for other draws.
+    std::vector<softwareRt::Triangle> readDraw(const RasterGeometry& geometry) {
+      using Topology = softwareRt::DrawSource::Topology;
+      const RasterBuffer& positions = geometry.positionBuffer;
+      if (!positions.defined() || positions.mapPtr() == nullptr || positions.length() <= positions.offsetFromSlice()
+          || (positions.vertexFormat() != VK_FORMAT_R32G32B32_SFLOAT && positions.vertexFormat() != VK_FORMAT_R32G32B32A32_SFLOAT)) {
+        return {};
+      }
+
+      softwareRt::DrawSource source;
+      switch (geometry.topology) {
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: source.topology = Topology::List; break;
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: source.topology = Topology::Strip; break;
+      case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: source.topology = Topology::Fan; break;
+      default: return {};
+      }
+      source.positions = positions.mapPtr(positions.offsetFromSlice());
+      source.positionSize = positions.length() - positions.offsetFromSlice();
+      source.stride = positions.stride();
+      source.vertexCount = geometry.vertexCount;
+
+      const RasterBuffer& indices = geometry.indexBuffer;
+      if (geometry.indexCount > 0) {
+        if (!indices.defined() || indices.mapPtr() == nullptr || indices.length() <= indices.offsetFromSlice()) {
+          return {};
+        }
+        source.indices = indices.mapPtr(indices.offsetFromSlice());
+        source.indexSize = indices.length() - indices.offsetFromSlice();
+        source.indexCount = geometry.indexCount;
+        source.hasWideIndices = indices.indexType() == VK_INDEX_TYPE_UINT32;
+      }
+      return softwareRt::readTriangles(source);
+    }
 
     Rc<DxvkBuffer> createGpuBuffer(DxvkDevice* device, const VkDeviceSize size, const VkBufferUsageFlags usage, const char* name) {
       DxvkBufferCreateInfo info;
@@ -93,11 +194,17 @@ namespace dxvk {
     m_instanceBuffer = nullptr;
     m_constantBuffer = nullptr;
     m_packedBuffer = nullptr;
+    m_materialBuffer = nullptr;
+    m_exposureBuffer = nullptr;
+    m_pendingMaterials.clear();
     for (uint32_t i = 0; i < 2; i++) {
       m_lighting[i].reset();
       m_surface[i].reset();
       m_filtered[i].reset();
+      m_gain[i].reset();
     }
+    m_gameImage.reset();
+    m_relitImage.reset();
     m_albedo.reset();
     m_image.reset();
 
@@ -116,7 +223,7 @@ namespace dxvk {
     return found != m_materials.end() ? found->second : Material();
   }
 
-  void SoftwareLighting::setMesh(const uint64_t id, softwareRt::Mesh&& mesh) {
+  bool SoftwareLighting::setMesh(const uint64_t id, softwareRt::Mesh&& mesh) {
     if (!m_scene) {
       // Leaves hold up to four triangles, and trees of real meshes stay well below one node for two triangles.
       m_scene.emplace(std::max(maxTriangles(), 1024u), std::max(maxTriangles(), 1024u) * 3 / 4);
@@ -124,7 +231,9 @@ namespace dxvk {
     if (!m_scene->setMesh(id, std::move(mesh))) {
       ONCE(Logger::warn(str::format("[RTX info] Software ray tracing: the scene is full at ", m_scene->getTriangleCount(),
                                     " triangles, so some meshes are missing. rtx.softwareLighting.maxTriangles raises the limit.")));
+      return false;
     }
+    return true;
   }
 
   void SoftwareLighting::removeMesh(const uint64_t id) {
@@ -163,6 +272,199 @@ namespace dxvk {
     m_frameLights.push_back(id);
   }
 
+  uint32_t SoftwareLighting::getGameMaterial(const DrawCallState& draw) {
+    DxvkImageView* const view = draw.getMaterialData().getColorTexture().getImageView();
+    if (view == nullptr || view->info().type != VK_IMAGE_VIEW_TYPE_2D || (view->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
+      return 0;
+    }
+    const uint64_t id = draw.getMaterialData().getColorTexture().getImageHash();
+    const auto found = m_gameMaterials.find(id);
+    if (found != m_gameMaterials.end()) {
+      return found->second;
+    }
+    const uint32_t index = static_cast<uint32_t>(m_gameMaterials.size()) + 1;
+    if (index >= SOFTWARE_LIGHTING_MAX_MATERIALS) {
+      ONCE(Logger::warn("[RTX info] Software ray tracing: the game uses more textures than expected, so some surfaces are traced as white."));
+      return 0;
+    }
+    m_gameMaterials.emplace(id, index);
+    m_pendingMaterials.push_back({ index, view });
+    return index;
+  }
+
+  void SoftwareLighting::addGameDraw(const DrawCallState& draw) {
+    ScopedCpuProfileZone();
+    // What does not cover a surface completely, moves with bones or lies on another surface stays part of the game's picture
+    // only. As a solid mesh it would cast wrong shadows.
+    const LegacyMaterialData& material = draw.getMaterialData();
+    const bool isLeftOut = draw.usesVertexShader || draw.isDrawingToRaytracedRenderTarget || !draw.zWriteEnable
+      || material.blendMode.enableBlending || material.alphaTestEnabled || draw.getSkinningState().numBones > 0
+      || draw.cameraType != CameraType::Main
+      || draw.testCategoryFlags(InstanceCategories::Sky, InstanceCategories::Ignore, InstanceCategories::Hidden,
+                                InstanceCategories::WorldUI, InstanceCategories::WorldMatte, InstanceCategories::Particle,
+                                InstanceCategories::Beam, InstanceCategories::DecalStatic, InstanceCategories::DecalDynamic);
+    if (isLeftOut) {
+      return;
+    }
+
+    const RasterGeometry& geometry = draw.getGeometryData();
+    const uint64_t id = geometry.getHashForRule<rules::FullGeometryHash>();
+    GameMesh& mesh = m_gameMeshes.try_emplace(id, GameMesh { m_gameFrame, m_gameFrame }).first->second;
+    mesh.lastFrame = m_gameFrame;
+    if (!mesh.isInScene) {
+      // Meshes that the game changes in every frame have a new hash each time, so they never get this far.
+      if (mesh.isRejected || mesh.firstFrame == m_gameFrame || m_newGameTriangles >= kMaxNewTrianglesPerFrame) {
+        return;
+      }
+      const std::vector<softwareRt::Triangle> triangles = readDraw(geometry);
+      m_newGameTriangles += static_cast<uint32_t>(triangles.size());
+      mesh.isInScene = !triangles.empty() && setMesh(id, softwareRt::buildMesh(triangles));
+      mesh.isRejected = !mesh.isInScene;
+      if (mesh.isRejected) {
+        return;
+      }
+    }
+    m_gameInstanceCount++;
+    m_scene->addFrameInstance(id, toSoftwareTransform(draw.getTransformData().objectToWorld), getGameMaterial(draw));
+  }
+
+  void SoftwareLighting::addGameLight(const uint64_t id, const RtLight& light) {
+    Light result;
+    result.radiance = light.getRadiance();
+    switch (light.getType()) {
+    case RtLightType::Sphere:
+      result.positionOrDirection = light.getPosition();
+      result.radius = light.getSphereLight().getRadius();
+      break;
+    case RtLightType::Distant:
+      result.isDistant = true;
+      result.positionOrDirection = light.getDirection();
+      result.radius = std::clamp(light.getDistantLight().getHalfAngle(), 1e-4f, 1.5f);
+      break;
+    default:
+      return;
+    }
+    m_newGameLights[id] = result;
+  }
+
+  void SoftwareLighting::setGameCamera(const RtCamera& camera) {
+    // A camera of the Remix API was set on purpose, so it comes first.
+    if (!m_camera) {
+      setCamera(Matrix4(camera.getWorldToView(false)), Matrix4(camera.getViewToProjection()));
+      m_isGameCamera = m_camera.has_value();
+    }
+  }
+
+  void SoftwareLighting::removeUnusedGameMeshes() {
+    constexpr uint32_t kKeptFrameCount = 600;
+    if (m_gameFrame % 64 != 0) {
+      return;
+    }
+    bool hasRemoved = false;
+    for (auto it = m_gameMeshes.begin(); it != m_gameMeshes.end();) {
+      if (m_gameFrame - it->second.lastFrame > (it->second.isInScene ? kKeptFrameCount : 2)) {
+        if (it->second.isInScene) {
+          removeMesh(it->first);
+          hasRemoved = true;
+        }
+        it = m_gameMeshes.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (hasRemoved) {
+      for (auto& [id, mesh] : m_gameMeshes) {
+        mesh.isRejected = false;
+      }
+    }
+  }
+
+  void SoftwareLighting::averageMaterials(const Rc<DxvkContext>& ctx) {
+    ScopedGpuProfileZone(ctx, "Software Materials");
+    // A level load brings hundreds of textures, which are spread over some frames.
+    constexpr size_t kMaxPerFrame = 64;
+    const size_t count = std::min(m_pendingMaterials.size(), kMaxPerFrame);
+    for (size_t i = 0; i < count; i++) {
+      const PendingMaterial& pending = m_pendingMaterials[i];
+      SoftwareMaterialArgs args = {};
+      args.material = pending.index;
+      args.isGammaEncoded = imageFormatInfo(pending.view->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb) ? 0 : 1;
+      ctx->bindResourceView(SOFTWARE_MATERIAL_BINDING_COLOR_INPUT, pending.view, nullptr);
+      ctx->bindResourceBuffer(SOFTWARE_MATERIAL_BINDING_MATERIALS_OUTPUT, DxvkBufferSlice(m_materialBuffer));
+      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareMaterialShader::getShader());
+      ctx->pushConstants(0, sizeof(args), &args);
+      ctx->dispatch(1, 1, 1);
+    }
+    m_pendingMaterials.erase(m_pendingMaterials.begin(), m_pendingMaterials.begin() + count);
+  }
+
+  void SoftwareLighting::relight(const Rc<DxvkContext>& context, const Rc<DxvkImageView>& lighting, const uint32_t current,
+                                 const Rc<DxvkImage>& targetImage) {
+    Rc<DxvkContext> ctx = context;
+    ScopedGpuProfileZone(ctx, "Software Relight");
+    const VkExtent3D targetExtent = targetImage->info().extent;
+    if (m_gameImage.image == nullptr || m_gameImage.image->info().extent.width != targetExtent.width
+        || m_gameImage.image->info().extent.height != targetExtent.height) {
+      m_gameImage = Resources::createImageResource(ctx, "software lighting game image", targetExtent, VK_FORMAT_R8G8B8A8_UNORM);
+      m_relitImage = Resources::createImageResource(ctx, "software lighting relit image", targetExtent, VK_FORMAT_R8G8B8A8_UNORM);
+    }
+    RtxContext::blitImageHelper(ctx, targetImage, m_gameImage.image, VK_FILTER_NEAREST);
+
+    const auto getWorkgroups = [](const VkExtent3D& extent) {
+      return util::computeBlockCount(extent, VkExtent3D { SOFTWARE_LIGHTING_THREAD_GROUP_SIZE, SOFTWARE_LIGHTING_THREAD_GROUP_SIZE, 1 });
+    };
+    const VkExtent3D workgroups = getWorkgroups(m_extent);
+    const DxvkBufferSlice constants(m_constantBuffer);
+
+    ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
+    ctx->bindResourceView(SOFTWARE_GAIN_BINDING_LIGHTING_INPUT, lighting, nullptr);
+    ctx->bindResourceView(SOFTWARE_GAIN_BINDING_SURFACE_INPUT, m_surface[current].view, nullptr);
+    ctx->bindResourceView(SOFTWARE_GAIN_BINDING_ALBEDO_INPUT, m_albedo.view, nullptr);
+    ctx->bindResourceView(SOFTWARE_GAIN_BINDING_GAME_INPUT, m_gameImage.view, nullptr);
+    ctx->bindResourceView(SOFTWARE_GAIN_BINDING_GAIN_OUTPUT, m_gain[0].view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareGainShader::getShader());
+    ctx->dispatch(workgroups.width, workgroups.height, 1);
+
+    // Textures repeat over distances that four passes, 30 pixels to each side, mostly cover.
+    constexpr uint32_t kPassCount = 4;
+    for (uint32_t pass = 0; pass < kPassCount; pass++) {
+      SoftwareFilterArgs args = {};
+      args.stepSize = 1u << pass;
+      ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
+      ctx->bindResourceView(SOFTWARE_FILTER_BINDING_LIGHTING_INPUT, m_gain[pass & 1].view, nullptr);
+      ctx->bindResourceView(SOFTWARE_FILTER_BINDING_SURFACE_INPUT, m_surface[current].view, nullptr);
+      ctx->bindResourceView(SOFTWARE_FILTER_BINDING_LIGHTING_OUTPUT, m_gain[(pass & 1) ^ 1].view, nullptr);
+      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareFilterShader::getShader());
+      ctx->pushConstants(0, sizeof(args), &args);
+      ctx->dispatch(workgroups.width, workgroups.height, 1);
+    }
+    const Rc<DxvkImageView>& gain = m_gain[kPassCount & 1].view;
+
+    SoftwareRelightArgs args = {};
+    args.strength = std::clamp(relightStrength(), 0.0f, 1.0f);
+    args.maxGain = std::clamp(relightRange(), 0.0f, 6.0f);
+    args.isExposureValid = m_isExposureValid ? 1 : 0;
+    m_isExposureValid = true;
+
+    ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
+    ctx->bindResourceView(SOFTWARE_EXPOSURE_BINDING_GAIN_INPUT, gain, nullptr);
+    ctx->bindResourceBuffer(SOFTWARE_EXPOSURE_BINDING_EXPOSURE_OUTPUT, DxvkBufferSlice(m_exposureBuffer));
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareExposureShader::getShader());
+    ctx->pushConstants(0, sizeof(args), &args);
+    ctx->dispatch(1, 1, 1);
+
+    const VkExtent3D targetWorkgroups = getWorkgroups(targetExtent);
+    ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
+    ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_GAIN_INPUT, gain, nullptr);
+    ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_GAME_INPUT, m_gameImage.view, nullptr);
+    ctx->bindResourceBuffer(SOFTWARE_RELIGHT_BINDING_EXPOSURE_INPUT, DxvkBufferSlice(m_exposureBuffer));
+    ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_IMAGE_OUTPUT, m_relitImage.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareRelightShader::getShader());
+    ctx->pushConstants(0, sizeof(args), &args);
+    ctx->dispatch(targetWorkgroups.width, targetWorkgroups.height, 1);
+    RtxContext::blitImageHelper(ctx, m_relitImage.image, targetImage, VK_FILTER_NEAREST);
+  }
+
   void SoftwareLighting::setCamera(const Matrix4& worldToView, const Matrix4& viewToProjection) {
     const Matrix4& projection = viewToProjection;
     if (projection[0][0] == 0.0f || projection[1][1] == 0.0f || projection[2][3] == 0.0f) {
@@ -189,6 +491,7 @@ namespace dxvk {
     camera.clipY = getRow(worldToProjection, 1);
     camera.clipW = getRow(worldToProjection, 3);
     m_camera = camera;
+    m_isGameCamera = false;
   }
 
   void SoftwareLighting::createBuffers() {
@@ -200,6 +503,9 @@ namespace dxvk {
                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "software scene instances");
     m_constantBuffer = createGpuBuffer(m_device, sizeof(SoftwareLightingArgs),
                                        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "software lighting constants");
+    m_materialBuffer = createGpuBuffer(m_device, SOFTWARE_LIGHTING_MAX_MATERIALS * sizeof(vec4),
+                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "software lighting materials");
+    m_exposureBuffer = createGpuBuffer(m_device, sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "software lighting exposure");
   }
 
   void SoftwareLighting::createImages(Rc<DxvkContext> ctx, const VkExtent3D& extent) {
@@ -207,6 +513,7 @@ namespace dxvk {
       m_lighting[i] = Resources::createImageResource(ctx, "software lighting", extent, VK_FORMAT_R16G16B16A16_SFLOAT);
       m_surface[i] = Resources::createImageResource(ctx, "software lighting surface", extent, VK_FORMAT_R32G32B32A32_UINT);
       m_filtered[i] = Resources::createImageResource(ctx, "software lighting filtered", extent, VK_FORMAT_R16G16B16A16_SFLOAT);
+      m_gain[i] = Resources::createImageResource(ctx, "software lighting gain", extent, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
     m_albedo = Resources::createImageResource(ctx, "software lighting albedo", extent, VK_FORMAT_R8G8B8A8_UNORM);
     m_image = Resources::createImageResource(ctx, "software lighting image", extent, VK_FORMAT_R8G8B8A8_UNORM);
@@ -304,6 +611,9 @@ namespace dxvk {
         addLight(found->second);
       }
     }
+    for (const auto& [id, light] : m_gameLights) {
+      addLight(light);
+    }
     const size_t lightCount = std::min<size_t>(candidates.size(), SOFTWARE_LIGHTING_MAX_LIGHTS);
     std::partial_sort(candidates.begin(), candidates.begin() + lightCount, candidates.end(), [](const Candidate& a, const Candidate& b) {
       return a.weight > b.weight;
@@ -327,10 +637,15 @@ namespace dxvk {
     ctx->writeToBuffer(m_constantBuffer, 0, sizeof(args), &args);
   }
 
-  void SoftwareLighting::dispatch(RtxContext* rtxContext, const Rc<DxvkImage>& targetImage) {
-    if (!m_camera || !m_scene || targetImage == nullptr) {
+  bool SoftwareLighting::dispatch(RtxContext* rtxContext, const Rc<DxvkImage>& targetImage) {
+    if (!m_camera || !m_scene || targetImage == nullptr || (m_isGameCamera && m_gameInstanceCount == 0)) {
       endFrame();
-      return;
+      return false;
+    }
+    if (m_isGameCamera && targetImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
+      ONCE(Logger::warn("[RTX info] Software ray tracing: the picture of the game is multisampled up to its end, so it cannot get traced light."));
+      endFrame();
+      return false;
     }
 
     const Rc<RtxContext> ctx = rtxContext;
@@ -342,6 +657,8 @@ namespace dxvk {
     const bool isResized = m_extent.width != extent.width || m_extent.height != extent.height;
     if (m_nodeBuffer == nullptr) {
       createBuffers();
+      const std::vector<vec4> white(SOFTWARE_LIGHTING_MAX_MATERIALS, vec4(1.0f, 1.0f, 1.0f, 1.0f));
+      ctx->writeToBuffer(m_materialBuffer, 0, white.size() * sizeof(vec4), white.data());
     }
     if (isResized) {
       createImages(ctx, extent);
@@ -354,6 +671,9 @@ namespace dxvk {
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     const VkExtent3D workgroups = util::computeBlockCount(
       extent, VkExtent3D { SOFTWARE_LIGHTING_THREAD_GROUP_SIZE, SOFTWARE_LIGHTING_THREAD_GROUP_SIZE, 1 });
+    if (!m_pendingMaterials.empty()) {
+      averageMaterials(ctx);
+    }
     const uint32_t current = m_frame & 1;
     const uint32_t previous = current ^ 1;
 
@@ -368,6 +688,7 @@ namespace dxvk {
       ctx->bindResourceView(SOFTWARE_TRACE_BINDING_LIGHTING_OUTPUT, m_lighting[current].view, nullptr);
       ctx->bindResourceView(SOFTWARE_TRACE_BINDING_SURFACE_OUTPUT, m_surface[current].view, nullptr);
       ctx->bindResourceView(SOFTWARE_TRACE_BINDING_ALBEDO_OUTPUT, m_albedo.view, nullptr);
+      ctx->bindResourceBuffer(SOFTWARE_TRACE_BINDING_MATERIALS, DxvkBufferSlice(m_materialBuffer));
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareTraceShader::getShader());
       ctx->dispatch(workgroups.width, workgroups.height, 1);
     }
@@ -406,12 +727,17 @@ namespace dxvk {
     }
 
     queueReadback(ctx);
-    RtxContext::blitImageHelper(ctx, m_image.image, targetImage, VK_FILTER_LINEAR);
+    if (m_isGameCamera) {
+      relight(ctx, lighting, current, targetImage);
+    } else {
+      RtxContext::blitImageHelper(ctx, m_image.image, targetImage, VK_FILTER_LINEAR);
+    }
 
     ONCE(Logger::info(str::format("[RTX info] Software ray tracing: first frame with ", m_scene->getTriangleCount(),
                                   " triangles in ", m_scene->getInstanceCount(), " instances.")));
     m_previousCamera = m_camera;
     endFrame();
+    return true;
   }
 
   void SoftwareLighting::queueReadback(const Rc<DxvkContext>& ctx) {
@@ -465,6 +791,15 @@ namespace dxvk {
 
   void SoftwareLighting::endFrame() {
     m_camera.reset();
+    m_isGameCamera = false;
+    if (!m_newGameLights.empty()) {
+      m_gameLights = std::move(m_newGameLights);
+      m_newGameLights.clear();
+    }
+    m_newGameTriangles = 0;
+    m_gameInstanceCount = 0;
+    m_gameFrame++;
+    removeUnusedGameMeshes();
     m_frameLights.clear();
     if (m_scene) {
       m_scene->endFrame();

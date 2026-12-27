@@ -48,11 +48,6 @@ float3 toneMap(float3 color)
   return select(color < knee, color, shoulder);
 }
 
-float3 encodeGamma(float3 color)
-{
-  return select(color <= 0.0031308f, color * 12.92f, 1.055f * pow(max(color, 1e-6f), 1.0f / 2.4f) - 0.055f);
-}
-
 [shader("compute")]
 [numthreads(SOFTWARE_LIGHTING_THREAD_GROUP_SIZE, SOFTWARE_LIGHTING_THREAD_GROUP_SIZE, 1)]
 void main(uint2 pixel : SV_DispatchThreadID)

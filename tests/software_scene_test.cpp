@@ -337,12 +337,54 @@ namespace {
   }
 }
 
+namespace {
+  void testReadTriangles() {
+    // Four corners of a square, 20 bytes apart.
+    float vertices[4][5] = { { 0, 0, 0, 9, 9 }, { 1, 0, 0, 9, 9 }, { 0, 1, 0, 9, 9 }, { 1, 1, 0, 9, 9 } };
+    const uint16_t list[6] = { 0, 1, 2, 2, 1, 3 };
+    const uint32_t outside[6] = { 0, 1, 2, 2, 1, 4 };
+    DrawSource source;
+    source.positions = vertices;
+    source.positionSize = sizeof(vertices);
+    source.stride = sizeof(vertices[0]);
+    source.vertexCount = 4;
+    source.indices = list;
+    source.indexSize = sizeof(list);
+    source.indexCount = 6;
+    std::vector<Triangle> triangles = readTriangles(source);
+    check(triangles.size() == 2, "a list of six indices is two triangles");
+    check(triangles.size() == 2 && triangles[1].corner[1] == 1.0f && triangles[1].edge1[0] == 1.0f && triangles[1].edge2[0] == 1.0f,
+          "corners follow the indices");
+    source.indices = outside;
+    source.indexSize = sizeof(outside);
+    source.hasWideIndices = true;
+    check(readTriangles(source).size() == 1, "a triangle with an index outside of the vertices is left out");
+    source.indexSize = 5 * sizeof(uint32_t);
+    source.indexCount = 1000;
+    check(readTriangles(source).size() == 1, "indices end with their buffer");
+    source.indices = nullptr;
+    source.topology = DrawSource::Topology::Strip;
+    check(readTriangles(source).size() == 2, "a strip of four corners is two triangles");
+    source.topology = DrawSource::Topology::Fan;
+    triangles = readTriangles(source);
+    check(triangles.size() == 2 && triangles[1].corner[0] == 0.0f && triangles[1].edge2[0] == 1.0f, "a fan keeps its first corner");
+    source.positionSize -= sizeof(vertices[0]);
+    check(readTriangles(source).size() == 1, "vertices end with their buffer");
+    source.positionSize = 8;
+    check(readTriangles(source).empty(), "a buffer without a whole position has no triangles");
+    source.positionSize = sizeof(vertices);
+    vertices[3][1] = NAN;
+    check(readTriangles(source).size() == 1, "a position that is not a number is left out");
+  }
+}
+
 int main() {
   testAllocator();
   testTransforms();
   testMesh();
   testTexcoords();
   testScene();
+  testReadTriangles();
   std::printf("%d checks failed\n", s_failures);
   return s_failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -16,7 +16,10 @@
 namespace dxvk {
 
   class DxvkDevice;
+  class RtCamera;
   class RtxContext;
+  struct DrawCallState;
+  struct RtLight;
 
   // Path traces the scene in compute shaders, on GPUs without ray tracing hardware.
   // Everything runs on the command stream thread, except for the functions that say otherwise.
@@ -45,7 +48,8 @@ namespace dxvk {
     void setMaterial(uint64_t id, const Material& material);
     Material getMaterial(uint64_t id) const;
 
-    void setMesh(uint64_t id, softwareRt::Mesh&& mesh);
+    // Returns false when the scene is full.
+    bool setMesh(uint64_t id, softwareRt::Mesh&& mesh);
     void removeMesh(uint64_t id);
     void setInstance(uint64_t id, uint64_t mesh, const softwareRt::Transform& transform);
     void removeInstance(uint64_t id);
@@ -56,11 +60,19 @@ namespace dxvk {
     void removeLight(uint64_t id, bool isRetained);
     void addFrameLight(uint64_t id);
 
+    // Draws and lights of a D3D9 game. A mesh joins the scene once it was drawn in two frames. What is drawn in a frame is
+    // traced in that frame. The lights stay until the game sets others.
+    void addGameDraw(const DrawCallState& draw);
+    void addGameLight(uint64_t id, const RtLight& light);
+    void setGameCamera(const RtCamera& camera);
+
     // Matrices apply to column vectors. Without a camera, the frame is not traced.
     void setCamera(const Matrix4& worldToView, const Matrix4& viewToProjection);
 
-    // Traces the frame and shows it in the target image. Does nothing in a frame without a camera.
-    void dispatch(RtxContext* ctx, const Rc<DxvkImage>& targetImage);
+    // Traces the frame. With the camera of the Remix API, the traced picture replaces the target image. With the camera of a
+    // game, the target image holds the picture the game drew, and gets the traced light.
+    // Returns false and changes nothing in a frame without a camera.
+    bool dispatch(RtxContext* ctx, const Rc<DxvkImage>& targetImage);
 
     // See rtx_software_lighting_api.h. May be called from any thread.
     int readLighting(remixinternal_SoftwareLightingInfo* info, void* data, uint32_t dataSize);
@@ -85,10 +97,29 @@ namespace dxvk {
       remixinternal_SoftwareLightingInfo info = {};
     };
 
+    struct GameMesh {
+      uint32_t firstFrame;
+      uint32_t lastFrame;
+      bool isInScene = false;
+      // The scene had no place, or the draw had no triangles.
+      bool isRejected = false;
+    };
+
+    struct PendingMaterial {
+      uint32_t index;
+      Rc<DxvkImageView> view;
+    };
+
     static constexpr uint32_t kReadbackCount = 3;
+    // Building trees for more triangles than this takes too long for one frame, so the rest waits for the next ones.
+    static constexpr uint32_t kMaxNewTrianglesPerFrame = 30000;
 
     void createBuffers();
     void createImages(Rc<DxvkContext> ctx, const VkExtent3D& extent);
+    uint32_t getGameMaterial(const DrawCallState& draw);
+    void removeUnusedGameMeshes();
+    void averageMaterials(const Rc<DxvkContext>& ctx);
+    void relight(const Rc<DxvkContext>& ctx, const Rc<DxvkImageView>& lighting, uint32_t current, const Rc<DxvkImage>& targetImage);
     void uploadScene(const Rc<DxvkContext>& ctx);
     void uploadConstants(const Rc<DxvkContext>& ctx, bool isHistoryValid);
     void queueReadback(const Rc<DxvkContext>& ctx);
@@ -103,12 +134,26 @@ namespace dxvk {
     std::vector<uint64_t> m_frameLights;
     std::optional<Camera> m_camera;
     std::optional<Camera> m_previousCamera;
+    bool m_isGameCamera = false;
+
+    std::unordered_map<uint64_t, GameMesh> m_gameMeshes;
+    std::unordered_map<uint64_t, uint32_t> m_gameMaterials;
+    std::vector<PendingMaterial> m_pendingMaterials;
+    std::unordered_map<uint64_t, Light> m_gameLights;
+    std::unordered_map<uint64_t, Light> m_newGameLights;
+    uint32_t m_newGameTriangles = 0;
+    uint32_t m_gameInstanceCount = 0;
+    // Counts frames of the game, while m_frame only counts traced ones.
+    uint32_t m_gameFrame = 1;
 
     Rc<DxvkBuffer> m_nodeBuffer;
     Rc<DxvkBuffer> m_triangleBuffer;
     Rc<DxvkBuffer> m_instanceBuffer;
     Rc<DxvkBuffer> m_constantBuffer;
     Rc<DxvkBuffer> m_packedBuffer;
+    Rc<DxvkBuffer> m_materialBuffer;
+    Rc<DxvkBuffer> m_exposureBuffer;
+    bool m_isExposureValid = false;
 
     VkExtent3D m_extent = { 0, 0, 0 };
     std::array<Resources::Resource, 2> m_lighting;
@@ -116,6 +161,9 @@ namespace dxvk {
     std::array<Resources::Resource, 2> m_filtered;
     Resources::Resource m_albedo;
     Resources::Resource m_image;
+    std::array<Resources::Resource, 2> m_gain;
+    Resources::Resource m_gameImage;
+    Resources::Resource m_relitImage;
 
     std::mutex m_readbackMutex;
     std::array<Readback, kReadbackCount> m_readbacks;
@@ -137,6 +185,10 @@ namespace dxvk {
                "Brightest value a single path may add. Lower values remove bright dots, but darken the light of small, strong sources.");
     RTX_OPTION("rtx.softwareLighting", Vector3, skyZenith, Vector3(0.25f, 0.42f, 0.75f), "Radiance of the sky straight up.");
     RTX_OPTION("rtx.softwareLighting", Vector3, skyHorizon, Vector3(0.55f, 0.65f, 0.75f), "Radiance of the sky at the horizon.");
+    RTX_OPTION("rtx.softwareLighting", float, relightStrength, 1.0f,
+               "How far the traced light replaces the light in the picture of a D3D9 game, from 0 to 1.");
+    RTX_OPTION("rtx.softwareLighting", float, relightRange, 2.0f,
+               "How much brighter or darker the traced light can make a place in the picture of a D3D9 game, in powers of two.");
     RTX_OPTION("rtx.softwareLighting", float, groundShare, 0.3f,
                "Radiance below the horizon where a ray hits nothing, as a share of the sky at the horizon.");
   };

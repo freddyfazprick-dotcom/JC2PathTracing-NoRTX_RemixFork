@@ -15,6 +15,8 @@
 #define SOFTWARE_TRACE_BINDING_SURFACE_OUTPUT 7
 #define SOFTWARE_TRACE_BINDING_ALBEDO_OUTPUT 8
 
+#define SOFTWARE_TRACE_BINDING_MATERIALS 9
+
 #define SOFTWARE_FILTER_BINDING_LIGHTING_INPUT 1
 #define SOFTWARE_FILTER_BINDING_SURFACE_INPUT 2
 #define SOFTWARE_FILTER_BINDING_LIGHTING_OUTPUT 3
@@ -25,8 +27,27 @@
 #define SOFTWARE_RESOLVE_BINDING_PACKED_OUTPUT 4
 #define SOFTWARE_RESOLVE_BINDING_IMAGE_OUTPUT 5
 
+#define SOFTWARE_MATERIAL_BINDING_COLOR_INPUT 0
+#define SOFTWARE_MATERIAL_BINDING_MATERIALS_OUTPUT 1
+
+#define SOFTWARE_GAIN_BINDING_LIGHTING_INPUT 1
+#define SOFTWARE_GAIN_BINDING_SURFACE_INPUT 2
+#define SOFTWARE_GAIN_BINDING_ALBEDO_INPUT 3
+#define SOFTWARE_GAIN_BINDING_GAME_INPUT 4
+#define SOFTWARE_GAIN_BINDING_GAIN_OUTPUT 5
+
+#define SOFTWARE_EXPOSURE_BINDING_GAIN_INPUT 1
+#define SOFTWARE_EXPOSURE_BINDING_EXPOSURE_OUTPUT 2
+
+#define SOFTWARE_RELIGHT_BINDING_GAIN_INPUT 1
+#define SOFTWARE_RELIGHT_BINDING_GAME_INPUT 2
+#define SOFTWARE_RELIGHT_BINDING_EXPOSURE_INPUT 3
+#define SOFTWARE_RELIGHT_BINDING_IMAGE_OUTPUT 4
+
 #define SOFTWARE_LIGHTING_THREAD_GROUP_SIZE 8
 #define SOFTWARE_LIGHTING_MAX_LIGHTS 16
+// The first material is white. Meshes of the Remix API use it, because their triangles hold the color.
+#define SOFTWARE_LIGHTING_MAX_MATERIALS 4096
 
 // Radiance of lights is given as what a white diffuse surface that faces the light reflects.
 struct SoftwareLight {
@@ -76,4 +97,17 @@ struct SoftwareLightingArgs {
 struct SoftwareFilterArgs {
   uint stepSize;
   uint filterSunlight;
+};
+
+struct SoftwareMaterialArgs {
+  uint material;
+  // Whether the texture holds gamma encoded values that the view does not decode.
+  uint isGammaEncoded;
+};
+
+struct SoftwareRelightArgs {
+  float strength;
+  // Largest change of the brightness, in powers of two.
+  float maxGain;
+  uint isExposureValid;
 };

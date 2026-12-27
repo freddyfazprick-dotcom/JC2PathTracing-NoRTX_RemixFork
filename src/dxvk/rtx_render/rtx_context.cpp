@@ -576,9 +576,27 @@ namespace dxvk {
       // this the first-use guide stays invisible, while the bridge already keeps all input from the game.
       RtxOptionManager::applyPendingValues(m_device.ptr(), /* forceOnChange */ false);
       if (m_device->usesSoftwareRt() && RtxOptions::enableRaytracing()) {
+        // A game injects before it draws its interface, and once more at the end of the frame.
+        if (m_frameLastInjected == m_device->getCurrentFrameId()) {
+          return;
+        }
+        if (targetImage == nullptr) {
+          const Rc<DxvkImageView>& renderTarget = m_state.om.renderTargets.color[0].view;
+          // A multisampled picture is only resolved at the end of the frame.
+          if (renderTarget == nullptr || renderTarget->imageInfo().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
+            return;
+          }
+          targetImage = renderTarget->image();
+        }
+        SoftwareLighting& softwareLighting = common->metaSoftwareLighting();
+        if (isCameraValid) {
+          softwareLighting.setGameCamera(getSceneManager().getCamera());
+        }
         spillRenderPass(false);
         unbindComputePipeline();
-        common->metaSoftwareLighting().dispatch(this, targetImage);
+        if (softwareLighting.dispatch(this, targetImage)) {
+          m_frameLastInjected = m_device->getCurrentFrameId();
+        }
       }
       return;
     }
@@ -1084,6 +1102,14 @@ namespace dxvk {
   }
 
   void RtxContext::addLights(const D3DLIGHT9* pLights, const uint32_t numLights) {
+    if (RtxOptions::shouldCaptureForSoftwareLighting()) {
+      for (uint32_t i = 0; i < numLights; i++) {
+        if (const std::optional<LightData> data = LightData::tryCreate(pLights[i])) {
+          getCommonObjects()->metaSoftwareLighting().addGameLight(XXH3_64bits(&pLights[i], sizeof(D3DLIGHT9)), data->toRtLight());
+        }
+      }
+      return;
+    }
     for (uint32_t i = 0; i < numLights; i++) {
       getSceneManager().addLight(pLights[i]);
     }
@@ -1132,6 +1158,11 @@ namespace dxvk {
         }
         // fallback
         drawCallState.cameraType = CameraType::Enum::Main;
+      }
+
+      if (RtxOptions::shouldCaptureForSoftwareLighting()) {
+        getCommonObjects()->metaSoftwareLighting().addGameDraw(drawCallState);
+        return;
       }
 
       if (tryHandleSky(&params, &drawCallState) == TryHandleSkyResult::SkipSubmit) {

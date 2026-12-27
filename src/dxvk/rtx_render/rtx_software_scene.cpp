@@ -1,5 +1,6 @@
 #include "rtx_software_scene.h"
 
+#include <cstring>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -254,6 +255,63 @@ namespace dxvk::softwareRt {
       }
     }
     return mesh;
+  }
+
+  std::vector<Triangle> readTriangles(const DrawSource& source) {
+    std::vector<Triangle> triangles;
+    if (source.positions == nullptr || source.stride < sizeof(float) * 3) {
+      return triangles;
+    }
+    const size_t readableVertices = source.positionSize < sizeof(float) * 3 ? 0
+      : (source.positionSize - sizeof(float) * 3) / source.stride + 1;
+    const size_t vertexCount = std::min<size_t>(source.vertexCount, readableVertices);
+    const size_t indexStride = source.hasWideIndices ? sizeof(uint32_t) : sizeof(uint16_t);
+    const size_t cornerCount = source.indices == nullptr ? vertexCount
+      : std::min<size_t>(source.indexCount, source.indexSize / indexStride);
+    if (cornerCount < 3) {
+      return triangles;
+    }
+
+    const auto readCorner = [&](const size_t corner, float (&position)[3]) {
+      size_t vertex = corner;
+      if (source.indices != nullptr) {
+        const uint8_t* index = static_cast<const uint8_t*>(source.indices) + corner * indexStride;
+        uint32_t wide = 0;
+        uint16_t narrow = 0;
+        if (source.hasWideIndices) {
+          std::memcpy(&wide, index, sizeof(wide));
+        } else {
+          std::memcpy(&narrow, index, sizeof(narrow));
+        }
+        vertex = source.hasWideIndices ? wide : narrow;
+      }
+      if (vertex >= vertexCount) {
+        return false;
+      }
+      std::memcpy(position, static_cast<const uint8_t*>(source.positions) + vertex * source.stride, sizeof(position));
+      return std::isfinite(position[0]) && std::isfinite(position[1]) && std::isfinite(position[2]);
+    };
+
+    const bool isList = source.topology == DrawSource::Topology::List;
+    const size_t triangleCount = isList ? cornerCount / 3 : cornerCount - 2;
+    triangles.reserve(triangleCount);
+    for (size_t i = 0; i < triangleCount; i++) {
+      const size_t first = isList ? i * 3 : source.topology == DrawSource::Topology::Fan ? 0 : i;
+      const size_t second = isList ? first + 1 : i + 1;
+      float corners[3][3];
+      if (!readCorner(first, corners[0]) || !readCorner(second, corners[1]) || !readCorner(second + 1, corners[2])) {
+        continue;
+      }
+      Triangle triangle = {};
+      triangle.albedo = 0xffffff;
+      for (uint32_t k = 0; k < 3; k++) {
+        triangle.corner[k] = corners[0][k];
+        triangle.edge1[k] = corners[1][k] - corners[0][k];
+        triangle.edge2[k] = corners[2][k] - corners[0][k];
+      }
+      triangles.push_back(triangle);
+    }
+    return triangles;
   }
 
   bool invert(const Transform& transform, Transform& result) {

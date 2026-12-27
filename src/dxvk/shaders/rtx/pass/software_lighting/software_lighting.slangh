@@ -57,3 +57,13 @@ float3 getViewRay(ConstantBuffer<SoftwareLightingArgs> cb, uint2 pixel)
   const float2 position = (float2(pixel) + 0.5f) / float2(cb.width, cb.height) * 2.0f - 1.0f;
   return cb.cameraForward.xyz + position.x * cb.cameraRight.xyz - position.y * cb.cameraUp.xyz;
 }
+
+float3 encodeGamma(float3 color)
+{
+  return select(color <= 0.0031308f, color * 12.92f, 1.055f * pow(max(color, 1e-6f), 1.0f / 2.4f) - 0.055f);
+}
+
+float3 decodeGamma(float3 color)
+{
+  return select(color <= 0.04045f, color / 12.92f, pow(max((color + 0.055f) / 1.055f, 1e-6f), 2.4f));
+}

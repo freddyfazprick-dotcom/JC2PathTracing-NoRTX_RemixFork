@@ -13,11 +13,30 @@ scene in compute shaders that need no Vulkan extension. `rtx.softwareRt = True` 
    `rtx.softwareLighting.bounceCount` bounces, each with the sun, one lamp and the sky. The result is averaged over frames.
 3. `software_filter.comp.slang` smooths the light along surfaces, `software_resolve.comp.slang` packs it and makes a picture.
 
-The scene comes from the Remix API: meshes, instances, materials with constant colors, sphere and distant lights and the camera.
-Draws of D3D9 games are not captured on these GPUs yet, so their picture is unchanged.
+The scene comes from the Remix API or from a D3D9 game. The API gives meshes, instances, materials with constant colors, sphere
+and distant lights and the camera, and the traced picture is the result.
 A host that draws its own picture reads the light with `remixinternal_ReadSoftwareLighting` (`rtx_software_lighting_api.h`).
 
-`tests/software_scene_test.cpp` compares the trees with testing every triangle.
+### D3D9 games
+The game keeps drawing its picture, and the traced light is applied to it. Textures, characters and particles stay as they are.
+
+1. `D3D9Rtx` hands over the draws of the fixed function pipeline, as it does for ray tracing hardware, and also lets the game
+   draw them (`rtx.softwareLighting.captureDraws`). `SoftwareLighting::addGameDraw` keeps solid geometry that the game drew in
+   two frames without a change.
+2. `software_material.comp.slang` averages each texture into one color, which colors the light a surface passes on.
+3. `software_gain.comp.slang` compares the traced picture with the one of the game. The filter smooths the difference along
+   surfaces, so the pattern of textures cancels out.
+4. `software_exposure.comp.slang` averages the difference over the picture, and `software_relight.comp.slang` applies what
+   remains. The game thus keeps its brightness, and light moves to where it belongs. The sky does not change.
+
+This runs before the game draws its interface when Remix recognizes the interface, for which its textures have to be marked as
+usual. Otherwise, and with multisampling, it runs at the end of the frame, over the interface.
+
+Not traced yet: draws with vertex shaders, skinned characters, alpha tested and blended surfaces. They get the light of the
+surface behind them. Games that draw everything with vertex shaders keep their picture.
+
+`tests/software_scene_test.cpp` compares the trees with testing every triangle. `tests/software_game_test.cpp` plays a small D3D9
+game with the built renderer and checks that the traced light adds the shadow which the game does not draw.
 
 ## The tracer in JC2FX
 | File | Part |

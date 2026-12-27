@@ -658,7 +658,7 @@ namespace dxvk {
         }
       }
       if (!isRaytracedRenderTarget) {
-        return RtxOptions::skipDrawCallsPostRTXInjection()
+        return RtxOptions::shouldRaytrace() && RtxOptions::skipDrawCallsPostRTXInjection()
                ? PrepareDrawFlag::Ignore
                : PrepareDrawFlag::PreserveDrawCallAndItsState;
       }
@@ -686,6 +686,11 @@ namespace dxvk {
     }
 
     if (status == RtxGeometryStatus::Rasterized) {
+      return PrepareDrawFlag::PreserveDrawCallAndItsState;
+    }
+
+    // The software path tracer reads positions on the CPU, where the results of vertex shaders are not available.
+    if (!RtxOptions::shouldRaytrace() && m_parent->UseProgrammableVS()) {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 
@@ -834,7 +839,7 @@ namespace dxvk {
 
     assert(status == RtxGeometryStatus::RayTraced);
 
-    const bool preserveOriginalDraw = needVertexCapture;
+    const bool preserveOriginalDraw = needVertexCapture || !RtxOptions::shouldRaytrace();
 
     return
       PrepareDrawFlag::CommitToRayTracing |
@@ -1301,7 +1306,7 @@ namespace dxvk {
   }
 
   PrepareDrawFlags D3D9Rtx::PrepareDrawGeometryForRT(const bool indexed, const DrawContext& context) {
-    if (!RtxOptions::shouldRaytrace() || !m_enableDrawCallConversion) {
+    if (!RtxOptions::shouldCaptureDraws() || !m_enableDrawCallConversion) {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 
@@ -1350,7 +1355,7 @@ namespace dxvk {
                                                        const uint32_t vertexSize,
                                                        const uint32_t vertexStride,
                                                        const DrawContext& drawContext) {
-    if (!RtxOptions::shouldRaytrace() || !m_enableDrawCallConversion) {
+    if (!RtxOptions::shouldCaptureDraws() || !m_enableDrawCallConversion) {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 
