@@ -16,7 +16,7 @@ improves the game's textures on the player's PC.
 - [x] **3. Flags kept from the driver** - buffers (`dxvk_buffer.cpp`), barriers (`dxvk_cmdlist.h`), descriptor pools
 - [x] **4. The game draws itself** - `RtxOptions::shouldRaytrace()` replaces `enableRaytracing()` where draws are taken over;
   hardware shaders, replacement assets and DLSS are not started
-- [ ] **5. Windows build** - the `Build` workflow, started by hand for this branch
+- [x] **5. Windows build** - the `Build` workflow, started by hand for this branch
 - [x] **6. Texture tool** - `portal2/textures`, tested by `portal2/textures/tests/test_textures.py`
 - [ ] **7. Test on the GTX 1650 Ti** - by the player, see `portal2/README.md`
 
