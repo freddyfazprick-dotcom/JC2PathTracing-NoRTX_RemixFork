@@ -381,6 +381,8 @@ int main(int argc, char** argv) {
     std::printf("%s: %s\n", isRight ? "right" : "WRONG", what);
     failures += isRight ? 0 : 1;
   };
+  // The camera looks down onto the floor, so the bottom of the picture must differ from the sky in the corner.
+  check(((game.pixels[(kHeight - 10) * kWidth + kWidth / 2] ^ game.pixels[0]) & 0xf0f0f0) != 0, "the game draws its floor");
   // Seven tiles of the texture apart, so both show the same part of it.
   constexpr Vec3 kInShadow = { 2.2f, 0.0f, 1.0f };
   constexpr Vec3 kInSun = { -4.8f, 0.0f, 1.0f };

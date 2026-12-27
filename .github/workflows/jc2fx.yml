@@ -111,7 +111,6 @@ jobs:
         $artifact = (gh api "repos/$env:GH_REPO/actions/artifacts?name=remix-release&per_page=30" | ConvertFrom-Json).artifacts |
           Where-Object { $_.workflow_run.head_branch -eq 'main' -and -not $_.expired } | Select-Object -First 1
         "renderer of run $($artifact.workflow_run.id), commit $($artifact.workflow_run.head_sha)"
-        New-Item -ItemType Directory release -Force | Out-Null
         gh run download $artifact.workflow_run.id --name remix-release --dir "$pwd\release"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $trex = Get-ChildItem release -Recurse -Directory -Force -Filter .trex | Select-Object -First 1
