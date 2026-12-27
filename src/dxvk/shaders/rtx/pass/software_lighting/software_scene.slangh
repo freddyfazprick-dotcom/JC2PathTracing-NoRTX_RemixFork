@@ -1,0 +1,216 @@
+#pragma once
+
+// The walk through the trees that rtx_software_scene.h builds. The layouts below match the structures there.
+
+static const uint kLeafBit = 0x80000000;
+static const uint kEmptyRef = 0xffffffff;
+static const uint kNoInstance = 0xffffffff;
+// Covers kMaxMeshDepth and kMaxTopDepth.
+static const uint kStackSize = 40;
+// Bounds the time a single ray can take. Rays of normal scenes need a small fraction of it.
+static const uint kMaxSteps = 1024;
+
+struct SoftwareNode
+{
+  float3 min0;
+  uint child0;
+  float3 max0;
+  uint child1;
+  float3 min1;
+  uint padding0;
+  float3 max1;
+  uint padding1;
+};
+
+struct SoftwareTriangle
+{
+  float3 corner;
+  uint albedo;
+  float3 edge1;
+  uint emissive;
+  float3 edge2;
+  float emissiveIntensity;
+};
+
+struct SoftwareInstance
+{
+  float4 worldToObject[3];
+  float4 objectToWorld[3];
+  uint root;
+  uint material;
+  uint padding0;
+  uint padding1;
+};
+
+struct SoftwareHit
+{
+  float distance;
+  uint triangleIndex;
+  uint instanceIndex;
+};
+
+[[vk::binding(SOFTWARE_TRACE_BINDING_NODES)]]
+StructuredBuffer<SoftwareNode> Nodes;
+
+[[vk::binding(SOFTWARE_TRACE_BINDING_TRIANGLES)]]
+StructuredBuffer<SoftwareTriangle> Triangles;
+
+[[vk::binding(SOFTWARE_TRACE_BINDING_INSTANCES)]]
+StructuredBuffer<SoftwareInstance> Instances;
+
+float3 transformPoint(float4 rows[3], float3 position)
+{
+  const float4 extended = float4(position, 1.0f);
+  return float3(dot(rows[0], extended), dot(rows[1], extended), dot(rows[2], extended));
+}
+
+float3 transformVector(float4 rows[3], float3 direction)
+{
+  return float3(dot(rows[0].xyz, direction), dot(rows[1].xyz, direction), dot(rows[2].xyz, direction));
+}
+
+float3 getSafeInverse(float3 direction)
+{
+  const float3 minimum = select(direction < 0.0f, float3(-1e-20f), float3(1e-20f));
+  return 1.0f / select(abs(direction) > 1e-20f, direction, minimum);
+}
+
+// Entry distance into a box, or a negative number when the ray misses it.
+float intersectBox(float3 low, float3 high, float3 origin, float3 inverseDirection, float maxDistance)
+{
+  const float3 a = (low - origin) * inverseDirection;
+  const float3 b = (high - origin) * inverseDirection;
+  const float3 near = min(a, b);
+  const float3 far = max(a, b);
+  const float entry = max(max(near.x, near.y), max(near.z, 0.0f));
+  const float exit = min(min(far.x, far.y), min(far.z, maxDistance));
+  // The exit is widened by the rounding error of the slab test, so that rays do not slip between boxes that touch.
+  return entry <= exit * 1.0000004f ? entry : -1.0f;
+}
+
+// Finds the closest triangle, or with `isAnyHit` stops at the first one. The direction does not need to be normalized,
+// and distances are measured in multiples of it.
+bool traceScene(uint root, float3 worldOrigin, float3 worldDirection, float maxDistance, const bool isAnyHit, out SoftwareHit hit)
+{
+  hit.distance = maxDistance;
+  hit.triangleIndex = 0;
+  hit.instanceIndex = kNoInstance;
+  if (root == kEmptyRef)
+  {
+    return false;
+  }
+
+  uint stack[kStackSize];
+  uint stackSize = 0;
+  uint instanceStackSize = 0;
+  uint instance = kNoInstance;
+  uint reference = root;
+
+  float3 origin = worldOrigin;
+  float3 direction = worldDirection;
+  float3 inverseDirection = getSafeInverse(direction);
+
+  for (uint step = 0; step < kMaxSteps; step++)
+  {
+    bool isDone = true;
+    if ((reference & kLeafBit) == 0)
+    {
+      const SoftwareNode node = Nodes[reference];
+      const float entry0 = node.child0 != kEmptyRef
+        ? intersectBox(node.min0, node.max0, origin, inverseDirection, hit.distance) : -1.0f;
+      const float entry1 = node.child1 != kEmptyRef
+        ? intersectBox(node.min1, node.max1, origin, inverseDirection, hit.distance) : -1.0f;
+      if (entry0 >= 0.0f && entry1 >= 0.0f)
+      {
+        const bool isSecondCloser = entry1 < entry0;
+        if (stackSize < kStackSize)
+        {
+          stack[stackSize++] = isSecondCloser ? node.child0 : node.child1;
+        }
+        reference = isSecondCloser ? node.child1 : node.child0;
+        isDone = false;
+      }
+      else if (entry0 >= 0.0f || entry1 >= 0.0f)
+      {
+        reference = entry0 >= 0.0f ? node.child0 : node.child1;
+        isDone = false;
+      }
+    }
+    else if (instance == kNoInstance)
+    {
+      instance = reference & ~kLeafBit;
+      instanceStackSize = stackSize;
+      const SoftwareInstance entered = Instances[instance];
+      origin = transformPoint(entered.worldToObject, worldOrigin);
+      direction = transformVector(entered.worldToObject, worldDirection);
+      inverseDirection = getSafeInverse(direction);
+      reference = entered.root;
+      isDone = false;
+    }
+    else
+    {
+      const uint first = (reference & ~kLeafBit) >> 3;
+      const uint count = reference & 7;
+      for (uint i = first; i < first + count; i++)
+      {
+        const SoftwareTriangle candidate = Triangles[i];
+        const float3 p = cross(direction, candidate.edge2);
+        const float determinant = dot(candidate.edge1, p);
+        if (determinant == 0.0f)
+        {
+          continue;
+        }
+        const float inverseDeterminant = 1.0f / determinant;
+        const float3 s = origin - candidate.corner;
+        const float u = dot(s, p) * inverseDeterminant;
+        const float3 q = cross(s, candidate.edge1);
+        const float v = dot(direction, q) * inverseDeterminant;
+        const float distance = dot(candidate.edge2, q) * inverseDeterminant;
+        if (u >= 0.0f && v >= 0.0f && u + v <= 1.0f && distance > 0.0f && distance < hit.distance)
+        {
+          hit.distance = distance;
+          hit.triangleIndex = i;
+          hit.instanceIndex = instance;
+        }
+      }
+      if (isAnyHit && hit.instanceIndex != kNoInstance)
+      {
+        return true;
+      }
+    }
+
+    if (isDone)
+    {
+      if (stackSize == 0)
+      {
+        break;
+      }
+      // The tree of an instance is finished when only the references from before it are left.
+      if (instance != kNoInstance && stackSize == instanceStackSize)
+      {
+        instance = kNoInstance;
+        origin = worldOrigin;
+        direction = worldDirection;
+        inverseDirection = getSafeInverse(direction);
+      }
+      reference = stack[--stackSize];
+    }
+  }
+  return hit.instanceIndex != kNoInstance;
+}
+
+// The normal of the hit triangle in the world, on the side the ray came from.
+float3 getHitNormal(SoftwareHit hit, float3 rayDirection)
+{
+  const SoftwareTriangle surface = Triangles[hit.triangleIndex];
+  const SoftwareInstance instance = Instances[hit.instanceIndex];
+  const float3 edge1 = transformVector(instance.objectToWorld, surface.edge1);
+  const float3 edge2 = transformVector(instance.objectToWorld, surface.edge2);
+  const float3 normal = normalize(cross(edge1, edge2));
+  return dot(normal, rayDirection) > 0.0f ? -normal : normal;
+}
+
+float3 unpackColor(uint packed)
+{
+  return float3(packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff) / 255.0f;
+}

@@ -583,6 +583,7 @@ namespace dxvk {
     m_imageUtils(device),
     m_postFx(device),
     m_srgbDither(device),
+    m_softwareLighting(device),
     m_capturer(new GameCapturer(device, m_sceneManager, m_exporter.get())),
     m_lastKnownWindowHandle((HWND) 0) { }
 
@@ -620,6 +621,7 @@ namespace dxvk {
     m_referenceDenoiserSecondLobe2.get().onDestroy();
     m_rayReconstruction.get().onDestroy();
     m_dlssNeuralRendering.get().onDestroy();
+    m_softwareLighting.get().onDestroy();
     m_dlss.get().onDestroy();
     m_dlfg.get().onDestroy();
     // NV-DXVK start: Shut down NGX after releasing its features

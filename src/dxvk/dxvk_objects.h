@@ -53,6 +53,7 @@
 #include "rtx_render/rtx_image_utils.h"
 #include "rtx_render/rtx_postFx.h"
 #include "rtx_render/rtx_srgb_dither.h"
+#include "rtx_render/rtx_software_lighting.h"
 #include "rtx_render/rtx_initializer.h"
 #include "rtx_render/rtx_scene_manager.h"
 #include "rtx_render/rtx_reflex.h"
@@ -291,6 +292,10 @@ namespace dxvk {
       return m_srgbDither.get();
     }
 
+    SoftwareLighting& metaSoftwareLighting() {
+      return m_softwareLighting.get();
+    }
+
     RtxReflex& metaReflex() {
       return m_reflex.get(m_device);
     }
@@ -423,6 +428,7 @@ namespace dxvk {
     Active<RtxImageUtils>                   m_imageUtils;
     Active<DxvkPostFx>                      m_postFx;
     Active<DxvkSRGBDither>                  m_srgbDither;
+    Active<SoftwareLighting>                m_softwareLighting;
     Lazy<RtxReflex>                         m_reflex;
     Lazy<RtxDustParticles>                  m_dustParticles;
     Lazy<RtxParticleSystemManager>          m_particleSystem;

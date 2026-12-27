@@ -1,0 +1,59 @@
+#pragma once
+
+#include "rtx/pass/software_lighting/software_lighting.h"
+
+static const float kSkyDepth = 1e9f;
+
+float getLuminance(float3 color)
+{
+  return dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// Octahedral mapping of a unit vector to 32 bits.
+uint packNormal(float3 normal)
+{
+  float2 folded = normal.xy / (abs(normal.x) + abs(normal.y) + abs(normal.z));
+  if (normal.z < 0.0f)
+  {
+    folded = (1.0f - abs(folded.yx)) * select(folded >= 0.0f, float2(1.0f), float2(-1.0f));
+  }
+  const uint2 quantized = uint2(round(saturate(folded * 0.5f + 0.5f) * 65535.0f));
+  return quantized.x | (quantized.y << 16);
+}
+
+float3 unpackNormal(uint packed)
+{
+  const float2 folded = float2(packed & 0xffff, packed >> 16) / 65535.0f * 2.0f - 1.0f;
+  float3 normal = float3(folded, 1.0f - abs(folded.x) - abs(folded.y));
+  if (normal.z < 0.0f)
+  {
+    normal.xy = (1.0f - abs(folded.yx)) * select(folded >= 0.0f, float2(1.0f), float2(-1.0f));
+  }
+  return normalize(normal);
+}
+
+// A surface texel holds the view depth, the packed normal and the number of accumulated frames.
+struct Surface
+{
+  float depth;
+  float3 normal;
+  float historyLength;
+
+  __init(uint4 packed)
+  {
+    depth = asfloat(packed.x);
+    normal = unpackNormal(packed.y);
+    historyLength = float(packed.z);
+  }
+
+  bool isSky()
+  {
+    return depth >= kSkyDepth;
+  }
+};
+
+float3 getViewRay(ConstantBuffer<SoftwareLightingArgs> cb, uint2 pixel)
+{
+  const float2 position = (float2(pixel) + 0.5f) / float2(cb.width, cb.height) * 2.0f - 1.0f;
+  return cb.cameraForward.xyz + position.x * cb.cameraRight.xyz - position.y * cb.cameraUp.xyz;
+}

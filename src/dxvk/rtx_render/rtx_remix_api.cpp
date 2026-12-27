@@ -30,6 +30,7 @@
 #include "rtx_option_manager.h"
 #include "rtx_globals.h"
 #include "rtx_gpu_resident_scene.h"
+#include "rtx_software_lighting.h"
 #include "rtx_options.h"
 #include "rtx_debug_view.h"
 
@@ -964,6 +965,90 @@ std::unique_ptr<dxvk::ExternalDrawState> dxvk::RemixAPIPrivateAccessor::toRtDraw
 }
 
 namespace {
+  // The software path keeps its own scene, because the scene manager builds its geometry for ray tracing hardware.
+  bool usesSoftwareLighting(dxvk::D3D9DeviceEx* remixDevice) {
+    return remixDevice->GetDXVKDevice()->usesSoftwareRt();
+  }
+
+  dxvk::SoftwareLighting& getSoftwareLighting(dxvk::DxvkContext* ctx) {
+    return ctx->getCommonObjects()->metaSoftwareLighting();
+  }
+
+  dxvk::softwareRt::Transform toSoftwareTransform(const remixapi_Transform& transform) {
+    dxvk::softwareRt::Transform result;
+    static_assert(sizeof(result.rows) == sizeof(transform.matrix));
+    std::memcpy(result.rows, transform.matrix, sizeof(result.rows));
+    return result;
+  }
+
+  // Colors of materials and vertices end up in the triangles, so a mesh is one tree even when it has several surfaces.
+  dxvk::softwareRt::Mesh toSoftwareMesh(const dxvk::SoftwareLighting& lighting, const remixapi_MeshInfo& info) {
+    ScopedCpuProfileZone();
+
+    const auto packColor = [](const dxvk::Vector3& color) {
+      const auto pack = [](const float value) {
+        return static_cast<uint32_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 255.0f));
+      };
+      return pack(color.x) | (pack(color.y) << 8) | (pack(color.z) << 16);
+    };
+
+    std::vector<dxvk::softwareRt::Triangle> triangles;
+    for (size_t i = 0; i < info.surfaces_count; i++) {
+      const remixapi_MeshInfoSurfaceTriangles& surface = info.surfaces_values[i];
+      const dxvk::SoftwareLighting::Material material = lighting.getMaterial(reinterpret_cast<uint64_t>(surface.material));
+      const size_t cornerCount = surface.indices_count > 0 ? surface.indices_count : surface.vertices_count;
+      for (size_t corner = 0; corner + 2 < cornerCount; corner += 3) {
+        const remixapi_HardcodedVertex* vertices[3];
+        bool isValid = true;
+        for (size_t k = 0; k < 3; k++) {
+          const size_t index = surface.indices_count > 0 ? surface.indices_values[corner + k] : corner + k;
+          isValid &= index < surface.vertices_count;
+          vertices[k] = isValid ? &surface.vertices_values[index] : nullptr;
+        }
+        if (!isValid) {
+          continue;
+        }
+
+        dxvk::softwareRt::Triangle triangle = {};
+        dxvk::Vector3 color = dxvk::Vector3(0.0f);
+        for (size_t k = 0; k < 3; k++) {
+          triangle.corner[k] = vertices[0]->position[k];
+          triangle.edge1[k] = vertices[1]->position[k] - vertices[0]->position[k];
+          triangle.edge2[k] = vertices[2]->position[k] - vertices[0]->position[k];
+          // The vertex format is B8G8R8A8.
+          const uint32_t packed = vertices[k]->color;
+          color += dxvk::Vector3(float((packed >> 16) & 0xff), float((packed >> 8) & 0xff), float(packed & 0xff)) * (1.0f / 765.0f);
+        }
+        triangle.albedo = packColor(dxvk::Vector3(color.x * material.albedo.x, color.y * material.albedo.y, color.z * material.albedo.z));
+        triangle.emissive = packColor(material.emissiveColor);
+        triangle.emissiveIntensity = material.emissiveIntensity;
+        triangles.push_back(triangle);
+      }
+    }
+    return dxvk::softwareRt::buildMesh(triangles);
+  }
+
+  // Returns nothing for a kind of light that the software path does not have.
+  std::optional<dxvk::SoftwareLighting::Light> toSoftwareLight(const remixapi_LightInfo& info) {
+    using namespace dxvk;
+    SoftwareLighting::Light light;
+    light.radiance = convert::tovec3(info.radiance);
+    if (const auto* distant = pnext::find<remixapi_LightInfoDistantEXT>(&info)) {
+      light.isDistant = true;
+      light.positionOrDirection = convert::tovec3(distant->direction);
+      light.radius = std::clamp(DegToRad(distant->angularDiameterDegrees * 0.5f), 1e-4f, 1.5f);
+      if (lengthSqr(light.positionOrDirection) > 0.0f) {
+        return light;
+      }
+    } else if (const auto* sphere = pnext::find<remixapi_LightInfoSphereEXT>(&info)) {
+      light.positionOrDirection = convert::tovec3(sphere->position);
+      light.radius = sphere->radius;
+      return light;
+    }
+    ONCE(Logger::warn("[RTX info] Software ray tracing: only distant and sphere lights are supported, others are left out."));
+    return {};
+  }
+
   dxvk::GpuResidentScene* tryGpuResidentScene(dxvk::D3D9DeviceEx* remixDevice) {
     return remixDevice->GetDXVKDevice()->getCommon()->getSceneManager().tryGpuResidentScene();
   }
@@ -1046,6 +1131,18 @@ namespace {
     auto handle = reinterpret_cast<remixapi_MaterialHandle>(info->hash);
     if (!handle) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    if (usesSoftwareLighting(remixDevice)) {
+      dxvk::SoftwareLighting::Material material;
+      if (const auto* opaque = pnext::find<remixapi_MaterialInfoOpaqueEXT>(info)) {
+        material.albedo = convert::tovec3(opaque->albedoConstant);
+      }
+      material.emissiveColor = convert::tovec3(info->emissiveColorConstant);
+      material.emissiveIntensity = std::max(info->emissiveIntensity, 0.0f);
+      remixDevice->GetDXVKDevice()->getCommon()->metaSoftwareLighting().setMaterial(info->hash, material);
+      *out_handle = handle;
+      return REMIXAPI_ERROR_CODE_SUCCESS;
     }
 
     // async load
@@ -1670,6 +1767,18 @@ namespace {
       }
     }
 
+    if (usesSoftwareLighting(remixDevice)) {
+      // The tree is built here, so that the command stream thread only has to place it.
+      auto mesh = toSoftwareMesh(remixDevice->GetDXVKDevice()->getCommon()->metaSoftwareLighting(), *info);
+      std::lock_guard lock { s_mutex };
+      const uint64_t id = s_nextMeshId++;
+      remixDevice->EmitCs([id, cMesh = std::move(mesh)](dxvk::DxvkContext* ctx) mutable {
+        getSoftwareLighting(ctx).setMesh(id, std::move(cMesh));
+      });
+      *out_handle = reinterpret_cast<remixapi_MeshHandle>(static_cast<uintptr_t>(id));
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
+
     auto allocatedSurfaces = std::vector<dxvk::RasterGeometry> {};
     allocatedSurfaces.reserve(info->surfaces_count);
     for (size_t i = 0; i < info->surfaces_count; i++) {
@@ -1697,6 +1806,12 @@ namespace {
       return destroyGpuResidentMesh(remixDevice, *scene, handle);
     }
     std::lock_guard lock { s_mutex };
+    if (usesSoftwareLighting(remixDevice)) {
+      remixDevice->EmitCs([id = reinterpret_cast<uint64_t>(handle)](dxvk::DxvkContext* ctx) {
+        getSoftwareLighting(ctx).removeMesh(id);
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
     remixDevice->EmitCs([cHandle = handle](dxvk::DxvkContext* ctx) {
       ctx->getCommonObjects()->getSceneManager()
         .destroyExternalMesh(dxvk::Rc<dxvk::DxvkContext>(ctx), cHandle);
@@ -1720,6 +1835,15 @@ namespace {
     if (dxvk::RtxOptions::enableNearPlaneOverride()) {
       assert(0);
       dxvk::RtxOptions::enableNearPlaneOverride.setImmediately(false);
+    }
+    if (usesSoftwareLighting(remixDevice)) {
+      const auto camera = convert::toRtCamera(*info);
+      if (camera.type == dxvk::CameraType::Main) {
+        remixDevice->EmitCs([camera](dxvk::DxvkContext* ctx) {
+          getSoftwareLighting(ctx).setCamera(camera.worldToView, camera.viewToProjection);
+        });
+      }
+      return REMIXAPI_ERROR_CODE_SUCCESS;
     }
     remixDevice->EmitCs([cRtCamera = convert::toRtCamera(*info)](dxvk::DxvkContext* ctx) {
       static_cast<dxvk::RtxContext*>(ctx)->prepareScreenResolution();
@@ -1861,6 +1985,15 @@ namespace {
       }
     }
 
+    if (usesSoftwareLighting(remixDevice)) {
+      std::lock_guard lock { s_mutex };
+      remixDevice->EmitCs<false>([mesh = reinterpret_cast<uint64_t>(info->mesh),
+                                  transform = toSoftwareTransform(info->transform)](dxvk::DxvkContext* ctx) {
+        getSoftwareLighting(ctx).addFrameInstance(mesh, transform);
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
+
     // Hoist conversion outside of mutex
     auto drawState = convert::toRtDrawState(*info);
 
@@ -1927,6 +2060,17 @@ namespace {
     if (!info || !out_handle || info->sType != REMIXAPI_STRUCT_TYPE_INSTANCE_INFO || !info->mesh) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
+    if (usesSoftwareLighting(remixDevice)) {
+      std::lock_guard lock { s_mutex };
+      // Instances share the counter of the meshes, which only has to keep the ids apart.
+      const uint64_t id = s_nextMeshId++;
+      remixDevice->EmitCs([id, mesh = reinterpret_cast<uint64_t>(info->mesh),
+                           transform = toSoftwareTransform(info->transform)](dxvk::DxvkContext* ctx) {
+        getSoftwareLighting(ctx).setInstance(id, mesh, transform);
+      });
+      *out_handle = reinterpret_cast<remixapi_SceneInstanceHandle>(static_cast<uintptr_t>(id));
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
     dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
     if (!scene) {
       using namespace dxvk;
@@ -1957,6 +2101,14 @@ namespace {
     if (!handle || !info || info->sType != REMIXAPI_STRUCT_TYPE_INSTANCE_INFO || !info->mesh) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
+    if (usesSoftwareLighting(remixDevice)) {
+      std::lock_guard lock { s_mutex };
+      remixDevice->EmitCs([id = reinterpret_cast<uint64_t>(handle), mesh = reinterpret_cast<uint64_t>(info->mesh),
+                           transform = toSoftwareTransform(info->transform)](dxvk::DxvkContext* ctx) {
+        getSoftwareLighting(ctx).setInstance(id, mesh, transform);
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
     dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
     if (!scene) {
       using namespace dxvk;
@@ -1981,6 +2133,13 @@ namespace {
     }
     if (!handle) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    if (usesSoftwareLighting(remixDevice)) {
+      std::lock_guard lock { s_mutex };
+      remixDevice->EmitCs([id = reinterpret_cast<uint64_t>(handle)](dxvk::DxvkContext* ctx) {
+        getSoftwareLighting(ctx).removeInstance(id);
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
     }
     dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
     if (!scene) {
@@ -2021,6 +2180,17 @@ namespace {
         dome->blendType < static_cast<int>(BlendType::kMinValue) ||
         dome->blendType > static_cast<int>(BlendType::kMaxValue))) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    if (usesSoftwareLighting(remixDevice)) {
+      if (const auto light = toSoftwareLight(*info)) {
+        std::lock_guard lock { s_mutex };
+        remixDevice->EmitCs([id = info->hash, cLight = *light](dxvk::DxvkContext* ctx) {
+          getSoftwareLighting(ctx).setLight(id, cLight, /* isRetained */ false);
+        });
+      }
+      *out_handle = handle;
+      return REMIXAPI_ERROR_CODE_SUCCESS;
     }
 
     // async load
@@ -2076,6 +2246,10 @@ namespace {
     }
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs([cHandle = handle](dxvk::DxvkContext* ctx) {
+      if (ctx->getDevice()->usesSoftwareRt()) {
+        getSoftwareLighting(ctx).removeLight(reinterpret_cast<uint64_t>(cHandle), /* isRetained */ false);
+        return;
+      }
       auto& lightMgr = ctx->getCommonObjects()->getSceneManager().getLightManager();
       lightMgr.removeExternalLight(cHandle);
     });
@@ -2096,6 +2270,10 @@ namespace {
     // async load
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs([lightHandle](dxvk::DxvkContext* dxvkCtx) {
+      if (dxvkCtx->getDevice()->usesSoftwareRt()) {
+        getSoftwareLighting(dxvkCtx).addFrameLight(reinterpret_cast<uint64_t>(lightHandle));
+        return;
+      }
       auto* ctx = static_cast<dxvk::RtxContext*>(dxvkCtx);
       ctx->commitExternalLightToRT(lightHandle);
     });
@@ -2124,6 +2302,15 @@ namespace {
     }
     const uint64_t id = s_nextRetainedLightId++;
     s_retainedLightIds.insert(id);
+    if (usesSoftwareLighting(remixDevice)) {
+      if (const auto light = toSoftwareLight(*info)) {
+        remixDevice->EmitCs([id, cLight = *light](dxvk::DxvkContext* ctx) {
+          getSoftwareLighting(ctx).setLight(id, cLight, /* isRetained */ true);
+        });
+      }
+      *out_handle = reinterpret_cast<remixapi_SceneLightHandle>(static_cast<uintptr_t>(id));
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
     remixDevice->EmitCs([id, cRtLight = *rtLight](dxvk::DxvkContext* ctx) {
       auto& lightMgr = ctx->getCommonObjects()->getSceneManager().getLightManager();
       s_retainedLights[id] = lightMgr.createExternallyTrackedLight(cRtLight);
@@ -2153,6 +2340,14 @@ namespace {
     if (s_retainedLightIds.count(id) == 0) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
+    if (usesSoftwareLighting(remixDevice)) {
+      if (const auto light = toSoftwareLight(*info)) {
+        remixDevice->EmitCs([id, cLight = *light](dxvk::DxvkContext* ctx) {
+          getSoftwareLighting(ctx).setLight(id, cLight, /* isRetained */ true);
+        });
+      }
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
     remixDevice->EmitCs([id, cRtLight = *rtLight](dxvk::DxvkContext* ctx) {
       const auto found = s_retainedLights.find(id);
       if (found == s_retainedLights.end()) {
@@ -2177,6 +2372,12 @@ namespace {
     }
     if (s_retainedLightIds.erase(id) == 0) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    if (usesSoftwareLighting(remixDevice)) {
+      remixDevice->EmitCs([id](dxvk::DxvkContext* ctx) {
+        getSoftwareLighting(ctx).removeLight(id, /* isRetained */ true);
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
     }
     remixDevice->EmitCs([id](dxvk::DxvkContext*) {
       const auto found = s_retainedLights.find(id);
@@ -2909,6 +3110,16 @@ extern "C"
       ctx->getCommonObjects()->getResources().setAovRequests(raw, coverage);
     });
     return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  // See rtx_software_lighting_api.h.
+  REMIXAPI int __stdcall remixinternal_ReadSoftwareLighting(remixinternal_SoftwareLightingInfo* info, void* data, uint32_t dataSize) {
+    std::lock_guard lock { s_mutex };
+    auto* device = tryAsDxvk();
+    if (!device) {
+      return 1;
+    }
+    return device->GetDXVKDevice()->getCommon()->metaSoftwareLighting().readLighting(info, data, dataSize);
   }
 
   REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_InitializeLibrary(const remixapi_InitializeLibraryInfo* info,

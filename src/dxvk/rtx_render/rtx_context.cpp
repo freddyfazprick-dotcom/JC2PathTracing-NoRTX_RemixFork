@@ -295,6 +295,10 @@ namespace dxvk {
   }
 
   void RtxContext::resetScreenResolution(const VkExtent3D& upscaleExtent) {
+    if (m_device->usesSoftwareRt() && !SoftwareLighting::allocateHardwareTargets()) {
+      return;
+    }
+
     // Defer NGX-dependent resolution setup until a scene needs a camera. This
     // keeps device creation and raster loading screens independent of NGX, without
     // temporarily choosing a fallback resolution that would alter camera jitter.
@@ -571,6 +575,11 @@ namespace dxvk {
       // The menus work without ray tracing too. Their changes, like opening and closing, only take effect here: without
       // this the first-use guide stays invisible, while the bridge already keeps all input from the game.
       RtxOptionManager::applyPendingValues(m_device.ptr(), /* forceOnChange */ false);
+      if (m_device->usesSoftwareRt() && RtxOptions::enableRaytracing()) {
+        spillRenderPass(false);
+        unbindComputePipeline();
+        common->metaSoftwareLighting().dispatch(this, targetImage);
+      }
       return;
     }
 

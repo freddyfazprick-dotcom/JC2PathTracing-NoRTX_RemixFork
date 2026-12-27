@@ -3,6 +3,22 @@
 Remix traces with Vulkan ray queries, which need `VK_KHR_ray_query`. This fork replaces them with a BVH traversal in
 compute shaders. JC2FX already traces the game's world this way; behind Remix's own passes it is still a design.
 
+## The path tracer in the Remix runtime
+On a GPU without ray tracing hardware, `SoftwareLighting` (`src/dxvk/rtx_render/rtx_software_lighting.*`) path traces the
+scene in compute shaders that need no Vulkan extension. `rtx.softwareRt = True` turns it on for any other GPU.
+
+1. `rtx_software_scene.*` builds one tree per mesh on the CPU and a small tree over the instances every frame. Only changed
+   meshes are uploaded.
+2. `software_trace.comp.slang` follows one path per pixel: the visible surface, a soft shadow of the sun, then
+   `rtx.softwareLighting.bounceCount` bounces, each with the sun, one lamp and the sky. The result is averaged over frames.
+3. `software_filter.comp.slang` smooths the light along surfaces, `software_resolve.comp.slang` packs it and makes a picture.
+
+The scene comes from the Remix API: meshes, instances, materials with constant colors, sphere and distant lights and the camera.
+Draws of D3D9 games are not captured on these GPUs yet, so their picture is unchanged.
+A host that draws its own picture reads the light with `remixinternal_ReadSoftwareLighting` (`rtx_software_lighting_api.h`).
+
+`tests/software_scene_test.cpp` compares the trees with testing every triangle.
+
 ## The tracer in JC2FX
 | File | Part |
 |---|---|
