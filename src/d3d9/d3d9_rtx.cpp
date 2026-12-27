@@ -667,7 +667,7 @@ namespace dxvk {
     const auto [status, triggerRtxInjection] = makeDrawCallType(drawContext);
 
     // When raytracing is enabled we want to completely remove the ignored drawcalls from further processing as early as possible
-    const PrepareDrawFlags prepareFlagsForIgnoredDraws = RtxOptions::enableRaytracing()
+    const PrepareDrawFlags prepareFlagsForIgnoredDraws = RtxOptions::shouldRaytrace()
                                                          ? PrepareDrawFlag::Ignore
                                                          : PrepareDrawFlag::PreserveDrawCallAndItsState;
 
@@ -1301,7 +1301,7 @@ namespace dxvk {
   }
 
   PrepareDrawFlags D3D9Rtx::PrepareDrawGeometryForRT(const bool indexed, const DrawContext& context) {
-    if (!RtxOptions::enableRaytracing() || !m_enableDrawCallConversion) {
+    if (!RtxOptions::shouldRaytrace() || !m_enableDrawCallConversion) {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 
@@ -1350,7 +1350,7 @@ namespace dxvk {
                                                        const uint32_t vertexSize,
                                                        const uint32_t vertexStride,
                                                        const DrawContext& drawContext) {
-    if (!RtxOptions::enableRaytracing() || !m_enableDrawCallConversion) {
+    if (!RtxOptions::shouldRaytrace() || !m_enableDrawCallConversion) {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 

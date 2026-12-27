@@ -10,6 +10,7 @@ namespace dxvk {
     
   DxvkCommandList::DxvkCommandList(DxvkDevice* device)
   : m_device        (device),
+    m_usesSoftwareRt(device->usesSoftwareRt()),
     m_vkd           (device->vkd()),
     m_vki           (device->instance()->vki()),
     m_cmdBuffersUsed(0),

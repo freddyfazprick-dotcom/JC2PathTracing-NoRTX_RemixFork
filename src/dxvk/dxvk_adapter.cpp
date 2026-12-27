@@ -24,6 +24,7 @@
 #include <unordered_set>
 
 #include "dxvk_adapter.h"
+#include "dxvk_software_rt.h"
 
 #include "dxvk_device.h"
 #include "dxvk_instance.h"
@@ -36,6 +37,7 @@
 // NV-DXVK end:
 // NV-DXVK start: Remix message box utilities
 #include "rtx_render/rtx_env.h"
+#include "rtx_render/rtx_options.h"
 // NV-DXVK end:
 // NV-DXVK start: Nsight Graphics capture
 #include "rtx_render/rtx_nsight_capture.h"
@@ -423,6 +425,25 @@ namespace dxvk {
     }
     // NV-DXVK end
 
+    // Software ray tracing: a GPU without ray tracing hardware still gets a device, without any of these extensions
+    softwareRt::HardwareSupport rtSupport;
+    rtSupport.accelerationStructure = m_deviceExtensions.supports(devExtensions.khrAccelerationStructure.name()) != 0;
+    rtSupport.rayQuery = m_deviceExtensions.supports(devExtensions.khrRayQueries.name()) != 0;
+    rtSupport.rayTracingPipeline = m_deviceExtensions.supports(devExtensions.khrRayTracingPipeline.name()) != 0;
+    rtSupport.deferredHostOperations = m_deviceExtensions.supports(devExtensions.khrDeferredHostOperations.name()) != 0;
+
+    const bool useSoftwareRt = softwareRt::isNeeded(RtxOptions::softwareRt(), rtSupport);
+    if (useSoftwareRt) {
+      for (DxvkExt* ext : { &devExtensions.khrAccelerationStructure, &devExtensions.khrRayQueries,
+                            &devExtensions.khrRayTracingPipeline, &devExtensions.khrDeferredHostOperations,
+                            &devExtensions.nvRayTracingInvocationReorder, &devExtensions.extOpacityMicromap }) {
+        ext->setMode(DxvkExtMode::Disabled);
+      }
+      Logger::info(str::format("[RTX info] Software ray tracing: on (", RtxOptions::softwareRt() ? "rtx.softwareRt is set" : "no ray tracing hardware",
+                               "). Acceleration structures: ", rtSupport.accelerationStructure, ", ray queries: ", rtSupport.rayQuery,
+                               ", ray tracing pipelines: ", rtSupport.rayTracingPipeline));
+    }
+
     DxvkNameSet extensionsEnabled;
 
     if (!m_deviceExtensions.enableExtensions(
@@ -509,6 +530,13 @@ namespace dxvk {
     // NV-DXVK start: Indirect ray dispatch support
     enabledFeatures.khrDeviceRayTracingPipelineFeatures.rayTracingPipelineTraceRaysIndirect = m_deviceFeatures.khrDeviceRayTracingPipelineFeatures.rayTracingPipelineTraceRaysIndirect;
     // NV-DXVK end
+    if (useSoftwareRt) {
+      // The rest of the renderer asks these features, not the extensions, whether the hardware is there
+      enabledFeatures.khrAccelerationStructureFeatures.accelerationStructure = VK_FALSE;
+      enabledFeatures.khrRayQueryFeatures.rayQuery = VK_FALSE;
+      enabledFeatures.khrDeviceRayTracingPipelineFeatures.rayTracingPipeline = VK_FALSE;
+      enabledFeatures.khrDeviceRayTracingPipelineFeatures.rayTracingPipelineTraceRaysIndirect = VK_FALSE;
+    }
     enabledFeatures.vulkan12Features.scalarBlockLayout = m_deviceFeatures.vulkan12Features.scalarBlockLayout;
     enabledFeatures.vulkan12Features.uniformBufferStandardLayout = m_deviceFeatures.vulkan12Features.uniformBufferStandardLayout;
     

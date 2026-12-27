@@ -22,6 +22,7 @@
 #pragma once
 
 #include <limits>
+#include <vector>
 
 #include "dxvk_bind_mask.h"
 #include "dxvk_buffer.h"
@@ -32,6 +33,7 @@
 #include "dxvk_limits.h"
 #include "dxvk_pipelayout.h"
 #include "dxvk_signal.h"
+#include "dxvk_software_rt.h"
 #include "dxvk_staging.h"
 #include "dxvk_stats.h"
 
@@ -674,6 +676,18 @@ namespace dxvk {
       const VkImageMemoryBarrier*   pImageMemoryBarriers) {
       m_cmdBuffersUsed.set(cmdBuffer);
 
+      // Without ray tracing hardware the driver knows neither its stages nor its access flags
+      std::vector<VkMemoryBarrier> memoryBarriers;
+      std::vector<VkBufferMemoryBarrier> bufferBarriers;
+      std::vector<VkImageMemoryBarrier> imageBarriers;
+      if (m_usesSoftwareRt) {
+        srcStageMask = softwareRt::translateStages(srcStageMask);
+        dstStageMask = softwareRt::translateStages(dstStageMask);
+        pMemoryBarriers = translateBarriers(memoryBarriers, memoryBarrierCount, pMemoryBarriers);
+        pBufferMemoryBarriers = translateBarriers(bufferBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers);
+        pImageMemoryBarriers = translateBarriers(imageBarriers, imageMemoryBarrierCount, pImageMemoryBarriers);
+      }
+
       m_vkd->vkCmdPipelineBarrier(getCmdBuffer(cmdBuffer),
         srcStageMask, dstStageMask, dependencyFlags,
         memoryBarrierCount,       pMemoryBarriers,
@@ -926,7 +940,24 @@ namespace dxvk {
   
   private:
     
+    // Returns the barriers themselves, or a translated copy in storage if one of them concerns ray tracing hardware
+    template<typename Barrier>
+    static const Barrier* translateBarriers(std::vector<Barrier>& storage, const uint32_t count, const Barrier* pBarriers) {
+      for (uint32_t i = 0; i < count; i++) {
+        if ((pBarriers[i].srcAccessMask | pBarriers[i].dstAccessMask) & softwareRt::kHardwareAccess) {
+          storage.assign(pBarriers, pBarriers + count);
+          for (Barrier& barrier : storage) {
+            barrier.srcAccessMask = softwareRt::translateAccess(barrier.srcAccessMask);
+            barrier.dstAccessMask = softwareRt::translateAccess(barrier.dstAccessMask);
+          }
+          return storage.data();
+        }
+      }
+      return pBarriers;
+    }
+
     DxvkDevice*         m_device;
+    bool                m_usesSoftwareRt;
     Rc<vk::DeviceFn>    m_vkd;
     Rc<vk::InstanceFn>  m_vki;
     

@@ -532,7 +532,7 @@ namespace dxvk {
     commitGraphicsState<true, false>();
 
     auto common = getCommonObjects();
-    const auto isRaytracingEnabled = RtxOptions::enableRaytracing();
+    const auto isRaytracingEnabled = RtxOptions::shouldRaytrace();
     const auto asyncShaderCompilationActive = RtxOptions::Shader::enableAsyncCompilation() && common->pipelineManager().remixShaderCompilationCount() > 0;
 
     // Whether a ray-traced scene is actually being rendered this frame.
@@ -974,7 +974,7 @@ namespace dxvk {
     // If injectRTX couldn't screenshot a final image or a pre-present screenshot is requested,
     // take a screenshot of a present image (with UI and others)
     {
-      const bool isRaytracingEnabled = RtxOptions::enableRaytracing();
+      const bool isRaytracingEnabled = RtxOptions::shouldRaytrace();
       const bool isCameraValid = getSceneManager().getCamera().isValid(m_device->getCurrentFrameId());
 
       if (!isRaytracingEnabled || !isCameraValid || s_capturePrePresentTestScreenshot) {

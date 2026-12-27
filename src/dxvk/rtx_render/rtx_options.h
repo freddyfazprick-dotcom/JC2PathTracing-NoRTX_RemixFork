@@ -303,6 +303,10 @@ namespace dxvk {
                    "Globally enables or disables ray tracing. When set to false the original game should render mostly as it would in DXVK typically.\n"
                    "Some artifacts may still appear however compared to the original game either due to issues with the underlying DXVK translation or issues in Remix itself.");
 
+    RTX_OPTION_ENV("rtx", bool, softwareRt, false, "DXVK_SOFTWARE_RT",
+                   "Runs without ray tracing hardware even if the GPU has it, to test the software path. Read once, when the game starts.\n"
+                   "GPUs without ray tracing hardware always use the software path. It shows the game's own picture for now, without path tracing.");
+
     RTX_OPTION("rtx", float, sceneScale, 1, "Defines the ratio of rendering unit (1cm) to game unit, i.e. sceneScale = 1cm / GameUnit.");
     RTX_OPTION("rtx", bool, zUp, false, "Indicates that the Z axis is the \"upward\" axis in the world when true, otherwise the Y axis when false.");
     RTX_OPTION("rtx", bool, leftHandedCoordinateSystem, false, "Indicates that the world space coordinate system is left-handed when true, otherwise right-handed when false.");
@@ -1408,6 +1412,7 @@ namespace dxvk {
     RTX_OPTION("rtx", uint32_t, applicationId, 102100511, "Used to uniquely identify the application to DLSS. Generally should not be changed without good reason.");
 
     static RtxOptions* s_instance;
+    inline static bool s_isRayTracingHardwareAvailable = true;
 
   public:
 
@@ -1544,6 +1549,10 @@ namespace dxvk {
       return true;
 #endif
     }
+
+    // Whether Remix's own passes, which need ray tracing hardware, draw the picture. The game draws it itself otherwise.
+    static bool shouldRaytrace() { return enableRaytracing() && s_isRayTracingHardwareAvailable; }
+    static void setIsRayTracingHardwareAvailable(bool isAvailable) { s_isRayTracingHardwareAvailable = isAvailable; }
 
     static bool getIsOpacityMicromapSupported() { return s_instance->opacityMicromap.isSupported; }
     static void setIsOpacityMicromapSupported(bool enabled) { s_instance->opacityMicromap.isSupported = enabled; }

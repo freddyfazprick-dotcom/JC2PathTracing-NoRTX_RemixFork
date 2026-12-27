@@ -194,7 +194,7 @@ namespace dxvk::hud {
       { 0.25f, 0.5f, 0.25f, 1.0f },
       "Raytracing Mode: ");
     
-    if (RtxOptions::enableRaytracing()) {
+    if (RtxOptions::shouldRaytrace()) {
       position.y += 16.0f;
       renderer.drawText(14.0f,
         { position.x, position.y },

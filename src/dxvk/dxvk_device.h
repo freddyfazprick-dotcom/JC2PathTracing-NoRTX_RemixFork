@@ -207,6 +207,16 @@ namespace dxvk {
     }
 
     /**
+     * \brief Whether this device runs without ray tracing hardware
+     *
+     * Acceleration structures, ray queries and ray tracing pipelines
+     * must not be used then, see dxvk_software_rt.h.
+     */
+    bool usesSoftwareRt() const {
+      return !m_features.khrAccelerationStructureFeatures.accelerationStructure;
+    }
+
+    /**
      * \brief Device properties
      * \returns Device properties
      */

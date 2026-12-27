@@ -84,7 +84,7 @@ namespace dxvk {
 
   
 // NV-DXVK start: use EXT_debug_utils
-  DxvkDescriptorPool::DxvkDescriptorPool(const Rc<vk::InstanceFn>& vki, const Rc<vk::DeviceFn>& vkd)
+  DxvkDescriptorPool::DxvkDescriptorPool(const Rc<vk::InstanceFn>& vki, const Rc<vk::DeviceFn>& vkd, bool hasAccelerationStructures)
     : m_vkd(vkd)
     , m_vki(vki) {
 // NV-DXVK end
@@ -107,7 +107,8 @@ namespace dxvk {
     info.pNext = nullptr;
     info.flags = 0;
     info.maxSets = maxSets;
-    info.poolSizeCount = pools.size();
+    // Acceleration structures come last in the list, and only exist with ray tracing hardware
+    info.poolSizeCount = hasAccelerationStructures ? pools.size() : pools.size() - 1;
     info.pPoolSizes = pools.data();
 
     // NV-DXVK start: Report the result of a failed descriptor pool creation

@@ -67,6 +67,8 @@ namespace dxvk {
   }
 
   void RtxInitializer::initialize() {
+    RtxOptions::setIsRayTracingHardwareAvailable(!m_device->usesSoftwareRt());
+
     ShaderManager::getInstance()->setDevice(m_device);
 
 #ifdef WITH_RTXIO
@@ -125,6 +127,14 @@ namespace dxvk {
     RtxOptionManager::applyPendingValues(m_device, /* forceOnChange */ true);
     // Nothing has been rendered yet, so a clear that the option callbacks requested needs no context.
     pCommon->getSceneManager().clearIfRequested(nullptr);
+
+    if (m_device->usesSoftwareRt()) {
+      // None of what follows can run without ray tracing hardware: it would only cost start-up time and video memory
+      Logger::info("[RTX info] Software ray tracing: skipping hardware shaders, replacement assets and DLSS.");
+      m_assetsLoaded = true;
+      m_warmupComplete = true;
+      return;
+    }
 
     // Kick off shader prewarming
     startPrewarmShaders();

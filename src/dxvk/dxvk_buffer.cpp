@@ -23,6 +23,7 @@
 #include "dxvk_barrier.h"
 #include "dxvk_buffer.h"
 #include "dxvk_device.h"
+#include "dxvk_software_rt.h"
 
 #include <algorithm>
 #include <numeric>
@@ -145,6 +146,10 @@ namespace dxvk {
     if (info.usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT))
     {
       info.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+    }
+
+    if (m_device->usesSoftwareRt()) {
+      info.usage = softwareRt::translateBufferUsage(info.usage);
     }
 
     info.sharingMode           = VK_SHARING_MODE_EXCLUSIVE;

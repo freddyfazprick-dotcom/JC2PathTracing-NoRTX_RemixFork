@@ -7299,7 +7299,7 @@ namespace dxvk {
 
       // The stage loop looks up hash sets under one lock of the option mutex.
       // Other options are read before it, since the mutex is not recursive.
-      const bool enableRaytracing = RtxOptions::enableRaytracing();
+      const bool enableRaytracing = RtxOptions::shouldRaytrace();
       const bool ignoreLastTextureStage = RtxOptions::ignoreLastTextureStage();
 
       auto filterActiveTextureStage = [this, &key, &lastActiveStageIdx, &numActiveStages, enableRaytracing, ignoreLastTextureStage]

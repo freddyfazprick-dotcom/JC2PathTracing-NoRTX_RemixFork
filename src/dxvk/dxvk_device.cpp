@@ -222,7 +222,7 @@ namespace dxvk {
 
     if (pool == nullptr)
       // NV-DXVK start: use EXT_debug_utils
-      pool = new DxvkDescriptorPool(m_instance->vki(), m_vkd);
+      pool = new DxvkDescriptorPool(m_instance->vki(), m_vkd, !usesSoftwareRt());
       // NV-DXVK end
     
     return pool;

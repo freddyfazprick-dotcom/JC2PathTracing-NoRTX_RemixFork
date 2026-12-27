@@ -157,6 +157,7 @@ dxvk_src = files([
   'dxvk_shader_key.h',
   'dxvk_signal.cpp',
   'dxvk_signal.h',
+  'dxvk_software_rt.h',
   'dxvk_spec_const.cpp',
   'dxvk_spec_const.h',
   'dxvk_staging.cpp',

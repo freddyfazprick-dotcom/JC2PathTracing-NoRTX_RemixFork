@@ -58,8 +58,8 @@ namespace dxvk {
     // NV-DXVK start: use EXT_debug_utils
     DxvkDescriptorPool(
       const Rc<vk::InstanceFn>& vki,
-      const Rc<vk::DeviceFn>& vkd
-    );
+      const Rc<vk::DeviceFn>& vkd,
+            bool              hasAccelerationStructures);
     // NV-DXVK end
 
     // NV-DXVK start: Adding global bindless resources
