@@ -145,7 +145,10 @@ static int start(const char *name, unsigned long pid)
 
 int main(int argc, char **argv)
 {
-    CreateDirectoryA("logs", NULL); h.log = fopen("logs\\JC2Remix.log", "w"); if (argc < 3) return fail("this program is started by JC2FX");
+    CreateDirectoryA("logs", NULL); h.log = fopen("logs\\JC2Remix.log", "w"); if (argc < 3) {
+        MessageBoxA(NULL, "JC2FX starts this program by itself while Just Cause 2 runs.\n\nStart the game from Steam. There is nothing to start here.", "JC2Remix", MB_OK | MB_ICONINFORMATION);
+        return fail("this program is started by JC2FX");
+    }
     if (start(argv[1], strtoul(argv[2], NULL, 10))) return 1;
     HANDLE both[2] = { h.game, h.wake }; unsigned last = 0, frames = 0, pics = 0; double told = now_s(), cost = 0; int open = 0;
     while (!rl_load(&h.s->quit)) {
