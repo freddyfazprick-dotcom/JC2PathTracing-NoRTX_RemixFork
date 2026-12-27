@@ -44,6 +44,7 @@ int main(int argc, char **argv)
 
     const float eye[3] = { 0, 1.7f, 0 }; float p[36 * 3]; static const float ab[7][6] = { { -40, -1, -40, 40, 0, 40 }, { -8, 0, 12, 8, 6, 12.5f }, { 2, 0, 6, 3.5f, 1.5f, 7.5f }, { -30, 0, 30, -28, 9, 32 }, { 28, 0, 30, 30, 9, 32 }, { -4, 0, 9, -3, 2, 10 }, { -12, 0, 5, -11, 3, 6 } };
     for (int seen = 0; seen < 2; seen++) for (unsigned i = 0; i < 7; i++) { SrtKey k = {{ i + 1 }}; int n = box(p, ab[i], ab[i] + 3); srt_seen(&w, &k, p, n, 0, eye, (double)seen, .4); }
+    srt_top(&w);                                                        /* for this program's own rays */
     printf("the world: %d meshes, %d triangles\n", w.nlive, w.ntri); CHECK(w.nlive == 7);
     unsigned last = 0, pics = 0; RlPic pic; memset(&pic, 0, sizeof pic); const unsigned *px = NULL; double start = now_s(); float sun[3] = { .5f, .7f, -.5f }, l = sqrtf(.99f);
     for (unsigned f = 1; f < 100000 && pics < 40 && now_s() - start < 120; f++) {
