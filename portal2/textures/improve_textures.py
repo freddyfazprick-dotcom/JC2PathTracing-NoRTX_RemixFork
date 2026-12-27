@@ -80,11 +80,20 @@ def keep_faithful(big, small, fine=.5, rounds=2):
     return big
 
 
+def roughness(grey):
+    """How strong the finest detail of a surface is. Outlines are not roughness: the middle value of the surroundings
+    ignores them, where an average would put speckles all along the edges of signs and letters."""
+    off = np.abs(grey - blur(grey, 1))
+    near = np.lib.stride_tricks.sliding_window_view(np.pad(off, 4, mode="edge"), (9, 9))[:, :, ::2, ::2]
+    middle = np.median(near.reshape(*grey.shape, -1), axis=-1).astype(np.float32)
+    return blur(middle, 1) * 1.48                                  # middle distance to standard deviation
+
+
 def add_grain(big, small, strength=.6):
     """Upscalers leave rough surfaces too smooth. Adds grain as strong as the original's own finest detail at that spot,
     so flat areas stay flat. It cancels out in every 2x2 pixels: smaller sizes and colours do not change."""
     grey = small.mean(-1)
-    rough = np.sqrt(blur((grey - blur(grey, 1)) ** 2, 3))
+    rough = roughness(grey)
     noise = np.random.default_rng(1).normal(0, 1, big.shape[:2]).astype(np.float32)
     noise -= np.repeat(np.repeat(halve(noise), 2, 0), 2, 1)
     p = PAD * 2                                                    # the borders of a tile must continue on its other side

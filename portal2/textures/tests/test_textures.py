@@ -147,6 +147,15 @@ class Textures(unittest.TestCase):
         self.assertGreater(inner[:, 80:110].std(), 3)
         self.assertLess(np.abs(tool.halve(grain)).max(), 1e-3)
 
+    def test_no_grain_along_hard_edges(self):
+        y, x = np.mgrid[0:96, 0:96]                                # a sign: dark shapes on a clean, light plate
+        px = np.full((96, 96, 4), 255, np.uint8)
+        px[..., :3] = np.where((x - 48) ** 2 + (y - 48) ** 2 < 900, 10, 235)[..., None]
+        px[8:12, :, :3] = 10                                       # and a thin line
+        small = tool.pad(px, 0)[..., :3].astype(np.float32)
+        plain = tool.resize(small, 2)
+        self.assertLess(np.abs(tool.add_grain(plain, small) - plain).max(), 2)
+
     def test_tiles_still_fit_together(self):
         y, x = np.mgrid[0:64, 0:64]
         px = np.full((64, 64, 4), 255, np.uint8)
