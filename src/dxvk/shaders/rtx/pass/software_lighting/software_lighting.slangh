@@ -58,6 +58,14 @@ float3 getViewRay(ConstantBuffer<SoftwareLightingArgs> cb, uint2 pixel)
   return cb.cameraForward.xyz + position.x * cb.cameraRight.xyz - position.y * cb.cameraUp.xyz;
 }
 
+// The light that arrives at a surface, in powers of two. `lighting` is a texel of the filtered light.
+float3 getLogLight(ConstantBuffer<SoftwareLightingArgs> cb, Surface surface, float4 lighting)
+{
+  const float sunFacing = saturate(dot(surface.normal, cb.sunDirection.xyz));
+  // Without a floor, places that no traced light reaches would turn black in games whose lamps are not known.
+  return log2(max(lighting.xyz, 0.0f) + cb.sunRadiance.xyz * (sunFacing * lighting.w) + 0.02f);
+}
+
 float3 encodeGamma(float3 color)
 {
   return select(color <= 0.0031308f, color * 12.92f, 1.055f * pow(max(color, 1e-6f), 1.0f / 2.4f) - 0.055f);

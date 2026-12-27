@@ -1,6 +1,6 @@
 #include "rtx/pass/software_lighting/software_lighting.slangh"
 
-// Averages the gain over the picture. The relight pass subtracts it, which keeps the brightness the game chose and only
+// Averages the change of the light over the picture. The relight pass subtracts it, which keeps the brightness the game chose and only
 // moves light to where it belongs.
 
 [[vk::binding(SOFTWARE_LIGHTING_BINDING_CONSTANTS)]]
@@ -8,6 +8,12 @@ ConstantBuffer<SoftwareLightingArgs> cb;
 
 [[vk::binding(SOFTWARE_EXPOSURE_BINDING_GAIN_INPUT)]]
 Texture2D<float4> GainInput;
+
+[[vk::binding(SOFTWARE_EXPOSURE_BINDING_LIGHTING_INPUT)]]
+Texture2D<float4> LightingInput;
+
+[[vk::binding(SOFTWARE_EXPOSURE_BINDING_SURFACE_INPUT)]]
+Texture2D<uint4> SurfaceInput;
 
 [[vk::binding(SOFTWARE_EXPOSURE_BINDING_EXPOSURE_OUTPUT)]]
 RWStructuredBuffer<float> Exposure;
@@ -26,8 +32,9 @@ void main()
   {
     for (uint x = 0; x < count.x; x++)
     {
-      const float4 gain = GainInput[(uint2(x, y) * 2 + 1) * uint2(cb.width, cb.height) / (count * 2)];
-      sum += dot(gain.xyz, float3(0.2126f, 0.7152f, 0.0722f)) * gain.w;
+      const uint2 pixel = (uint2(x, y) * 2 + 1) * uint2(cb.width, cb.height) / (count * 2);
+      const float4 gain = GainInput[pixel];
+      sum += getLuminance(gain.xyz + getLogLight(cb, Surface(SurfaceInput[pixel]), LightingInput[pixel])) * gain.w;
       weight += gain.w;
     }
   }

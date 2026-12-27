@@ -1103,6 +1103,7 @@ namespace dxvk {
 
   void RtxContext::addLights(const D3DLIGHT9* pLights, const uint32_t numLights) {
     if (RtxOptions::shouldCaptureForSoftwareLighting()) {
+      getCommonObjects()->metaSoftwareLighting().startGameLights();
       for (uint32_t i = 0; i < numLights; i++) {
         if (const std::optional<LightData> data = LightData::tryCreate(pLights[i])) {
           getCommonObjects()->metaSoftwareLighting().addGameLight(XXH3_64bits(&pLights[i], sizeof(D3DLIGHT9)), data->toRtLight());

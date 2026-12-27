@@ -1,13 +1,11 @@
 #include "rtx/pass/software_lighting/software_lighting.slangh"
 
-// Compares the traced picture with the one the game drew. The result is how many powers of two brighter each color has to
-// become. The filter averages it along surfaces, so that the pattern of textures cancels out and only the light is left.
+// Takes the light of the game out of its picture. The result is how many powers of two each color of the traced surface is
+// above the color in the picture, which is the inverse of the game's light. The filter averages it along surfaces, so that
+// the pattern of textures cancels out. The traced light is added after that, so its shadows stay sharp.
 
 [[vk::binding(SOFTWARE_LIGHTING_BINDING_CONSTANTS)]]
 ConstantBuffer<SoftwareLightingArgs> cb;
-
-[[vk::binding(SOFTWARE_GAIN_BINDING_LIGHTING_INPUT)]]
-Texture2D<float4> LightingInput;
 
 [[vk::binding(SOFTWARE_GAIN_BINDING_SURFACE_INPUT)]]
 Texture2D<uint4> SurfaceInput;
@@ -48,9 +46,5 @@ void main(uint2 pixel : SV_DispatchThreadID)
     game += decodeGamma(GameInput[uint2(place * float2(gameWidth, gameHeight))].xyz) * 0.25f;
   }
 
-  const float4 lighting = LightingInput[pixel];
-  const float sunFacing = saturate(dot(surface.normal, cb.sunDirection.xyz));
-  // Without a floor, places that no traced light reaches would turn black in games whose lamps are not known.
-  const float3 light = max(lighting.xyz, 0.0f) + cb.sunRadiance.xyz * (sunFacing * lighting.w) + 0.02f;
-  GainOutput[pixel] = float4(log2(AlbedoInput[pixel].xyz * light + 0.002f) - log2(game + 0.002f), 1.0f);
+  GainOutput[pixel] = float4(log2(AlbedoInput[pixel].xyz + 0.002f) - log2(game + 0.002f), 1.0f);
 }

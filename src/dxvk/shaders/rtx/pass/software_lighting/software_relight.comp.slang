@@ -8,6 +8,12 @@ ConstantBuffer<SoftwareLightingArgs> cb;
 [[vk::binding(SOFTWARE_RELIGHT_BINDING_GAIN_INPUT)]]
 Texture2D<float4> GainInput;
 
+[[vk::binding(SOFTWARE_RELIGHT_BINDING_LIGHTING_INPUT)]]
+Texture2D<float4> LightingInput;
+
+[[vk::binding(SOFTWARE_RELIGHT_BINDING_SURFACE_INPUT)]]
+Texture2D<uint4> SurfaceInput;
+
 [[vk::binding(SOFTWARE_RELIGHT_BINDING_GAME_INPUT)]]
 Texture2D<float4> GameInput;
 
@@ -40,11 +46,12 @@ void main(uint2 pixel : SV_DispatchThreadID)
   for (uint i = 0; i < 4; i++)
   {
     const int2 corner = int2(i & 1, i >> 1);
+    const int2 place = clamp(base + corner, 0, int2(cb.width, cb.height) - 1);
     // w is zero in the sky, which keeps its color.
-    const float4 value = GainInput[clamp(base + corner, 0, int2(cb.width, cb.height) - 1)];
+    const float4 value = GainInput[place];
     const float2 cornerWeight = select(corner == 1, fraction, 1.0f - fraction);
     const float share = cornerWeight.x * cornerWeight.y * value.w;
-    gain += value.xyz * share;
+    gain += (value.xyz + getLogLight(cb, Surface(SurfaceInput[place]), LightingInput[place])) * share;
     weight += share;
   }
 
@@ -57,7 +64,7 @@ void main(uint2 pixel : SV_DispatchThreadID)
 
   gain /= weight;
   // Lamps may tint a surface, but the color of a texture that was averaged wrongly must not take over.
-  const float brightness = dot(gain, float3(0.2126f, 0.7152f, 0.0722f));
+  const float brightness = getLuminance(gain);
   const float3 tint = clamp(gain - brightness, -0.5f, 0.5f);
   const float3 factor = exp2((clamp(brightness - Exposure[0], -args.maxGain, args.maxGain) + tint) * args.strength * weight);
 

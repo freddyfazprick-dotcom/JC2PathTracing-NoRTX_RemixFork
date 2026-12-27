@@ -27,10 +27,10 @@ The game keeps drawing its picture, and the traced light is applied to it. Textu
    (`rtx.useVertexCapture`), which the CPU reads some frames later. `rtx.softwareLighting.capturedDrawsPerFrame` draws take
    turns. `rtx_software_capture.*` finds the world in them: geometry that stayed in place while the camera moved.
 2. `software_material.comp.slang` averages each texture into one color, which colors the light a surface passes on.
-3. `software_gain.comp.slang` compares the traced picture with the one of the game. The filter smooths the difference along
-   surfaces, so the pattern of textures cancels out.
-4. `software_exposure.comp.slang` averages the difference over the picture, and `software_relight.comp.slang` applies what
-   remains. The game thus keeps its brightness, and light moves to where it belongs. The sky does not change.
+3. `software_gain.comp.slang` compares the colors of the traced surfaces with the picture of the game. The filter smooths the
+   difference along surfaces, so the pattern of textures cancels out and the light of the game remains.
+4. The traced light takes its place. `software_exposure.comp.slang` averages the change over the picture, and
+   `software_relight.comp.slang` applies what remains. The game thus keeps its brightness, and light moves to where it belongs. The sky does not change.
 
 This runs before the game draws its interface when Remix recognizes the interface, for which its textures have to be marked as
 usual. Otherwise, and with multisampling, it runs at the end of the frame, over the interface.

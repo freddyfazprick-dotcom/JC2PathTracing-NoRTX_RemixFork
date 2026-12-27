@@ -64,6 +64,8 @@ namespace dxvk {
     // Draws and lights of a D3D9 game. A mesh joins the scene once it was drawn in two frames. What is drawn in a frame is
     // traced in that frame. The lights stay until the game sets others.
     void addGameDraw(const DrawCallState& draw);
+    // Called each time the game changes its lights, before those that are on now are added. There may be none.
+    void startGameLights();
     void addGameLight(uint64_t id, const RtLight& light);
     void setGameCamera(const RtCamera& camera);
 
@@ -173,6 +175,7 @@ namespace dxvk {
     std::vector<PendingMaterial> m_pendingMaterials;
     std::unordered_map<uint64_t, Light> m_gameLights;
     std::unordered_map<uint64_t, Light> m_newGameLights;
+    bool m_hasNewGameLights = false;
     uint32_t m_newGameTriangles = 0;
     uint32_t m_gameInstanceCount = 0;
     softwareRt::PlaceTracker m_places;
@@ -226,6 +229,9 @@ namespace dxvk {
                "How far the traced light replaces the light in the picture of a D3D9 game, from 0 to 1.");
     RTX_OPTION("rtx.softwareLighting", float, relightRange, 2.0f,
                "How much brighter or darker the traced light can make a place in the picture of a D3D9 game, in powers of two.");
+    RTX_OPTION("rtx.softwareLighting", float, gameSunlight, 2.0f,
+               "How bright the directional lights of a D3D9 game are against the traced sky: the radiance of a white surface that faces a white light.\n"
+               "Higher values make shadows of the sun darker.");
     RTX_OPTION("rtx.softwareLighting", float, groundShare, 0.3f,
                "Radiance below the horizon where a ray hits nothing, as a share of the sky at the horizon.");
   };

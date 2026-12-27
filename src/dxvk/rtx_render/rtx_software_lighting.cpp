@@ -8,6 +8,7 @@
 #include "dxvk_scoped_annotation.h"
 #include "rtx_camera.h"
 #include "rtx_context.h"
+#include "rtx_light_manager.h"
 #include "rtx_lights.h"
 #include "rtx_shader_manager.h"
 #include "rtx/pass/software_lighting/software_lighting.h"
@@ -86,7 +87,6 @@ namespace dxvk {
 
       BEGIN_PARAMETER()
         CONSTANT_BUFFER(SOFTWARE_LIGHTING_BINDING_CONSTANTS)
-        TEXTURE2D(SOFTWARE_GAIN_BINDING_LIGHTING_INPUT)
         TEXTURE2D(SOFTWARE_GAIN_BINDING_SURFACE_INPUT)
         TEXTURE2D(SOFTWARE_GAIN_BINDING_ALBEDO_INPUT)
         TEXTURE2D(SOFTWARE_GAIN_BINDING_GAME_INPUT)
@@ -102,6 +102,8 @@ namespace dxvk {
       BEGIN_PARAMETER()
         CONSTANT_BUFFER(SOFTWARE_LIGHTING_BINDING_CONSTANTS)
         TEXTURE2D(SOFTWARE_EXPOSURE_BINDING_GAIN_INPUT)
+        TEXTURE2D(SOFTWARE_EXPOSURE_BINDING_LIGHTING_INPUT)
+        TEXTURE2D(SOFTWARE_EXPOSURE_BINDING_SURFACE_INPUT)
         RW_STRUCTURED_BUFFER(SOFTWARE_EXPOSURE_BINDING_EXPOSURE_OUTPUT)
       END_PARAMETER()
     };
@@ -114,6 +116,8 @@ namespace dxvk {
       BEGIN_PARAMETER()
         CONSTANT_BUFFER(SOFTWARE_LIGHTING_BINDING_CONSTANTS)
         TEXTURE2D(SOFTWARE_RELIGHT_BINDING_GAIN_INPUT)
+        TEXTURE2D(SOFTWARE_RELIGHT_BINDING_LIGHTING_INPUT)
+        TEXTURE2D(SOFTWARE_RELIGHT_BINDING_SURFACE_INPUT)
         TEXTURE2D(SOFTWARE_RELIGHT_BINDING_GAME_INPUT)
         STRUCTURED_BUFFER(SOFTWARE_RELIGHT_BINDING_EXPOSURE_INPUT)
         RW_TEXTURE2D(SOFTWARE_RELIGHT_BINDING_IMAGE_OUTPUT)
@@ -345,6 +349,10 @@ namespace dxvk {
     m_scene->addFrameInstance(id, toSoftwareTransform(draw.getTransformData().objectToWorld), getGameMaterial(draw));
   }
 
+  void SoftwareLighting::startGameLights() {
+    m_hasNewGameLights = true;
+  }
+
   void SoftwareLighting::addGameLight(const uint64_t id, const RtLight& light) {
     Light result;
     result.radiance = light.getRadiance();
@@ -357,6 +365,13 @@ namespace dxvk {
       result.isDistant = true;
       result.positionOrDirection = light.getDirection();
       result.radius = std::clamp(light.getDistantLight().getHalfAngle(), 1e-4f, 1.5f);
+      {
+        // The conversion gives every directional light the same radiance, however small its disk is, and leaves the rest to
+        // the exposure. Here the sky has a fixed brightness, so the light is scaled by what a surface receives from it.
+        const float intensity = LightManager::lightConversionDistantLightFixedIntensity();
+        const float sine = std::sin(result.radius);
+        result.radiance = intensity > 0.0f ? result.radiance * (gameSunlight() / (intensity * sine * sine)) : Vector3(0.0f);
+      }
       break;
     default:
       return;
@@ -572,7 +587,6 @@ namespace dxvk {
     const DxvkBufferSlice constants(m_constantBuffer);
 
     ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
-    ctx->bindResourceView(SOFTWARE_GAIN_BINDING_LIGHTING_INPUT, lighting, nullptr);
     ctx->bindResourceView(SOFTWARE_GAIN_BINDING_SURFACE_INPUT, m_surface[current].view, nullptr);
     ctx->bindResourceView(SOFTWARE_GAIN_BINDING_ALBEDO_INPUT, m_albedo.view, nullptr);
     ctx->bindResourceView(SOFTWARE_GAIN_BINDING_GAME_INPUT, m_gameImage.view, nullptr);
@@ -603,6 +617,8 @@ namespace dxvk {
 
     ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
     ctx->bindResourceView(SOFTWARE_EXPOSURE_BINDING_GAIN_INPUT, gain, nullptr);
+    ctx->bindResourceView(SOFTWARE_EXPOSURE_BINDING_LIGHTING_INPUT, lighting, nullptr);
+    ctx->bindResourceView(SOFTWARE_EXPOSURE_BINDING_SURFACE_INPUT, m_surface[current].view, nullptr);
     ctx->bindResourceBuffer(SOFTWARE_EXPOSURE_BINDING_EXPOSURE_OUTPUT, DxvkBufferSlice(m_exposureBuffer));
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SoftwareExposureShader::getShader());
     ctx->pushConstants(0, sizeof(args), &args);
@@ -611,6 +627,8 @@ namespace dxvk {
     const VkExtent3D targetWorkgroups = getWorkgroups(targetExtent);
     ctx->bindResourceBuffer(SOFTWARE_LIGHTING_BINDING_CONSTANTS, constants);
     ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_GAIN_INPUT, gain, nullptr);
+    ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_LIGHTING_INPUT, lighting, nullptr);
+    ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_SURFACE_INPUT, m_surface[current].view, nullptr);
     ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_GAME_INPUT, m_gameImage.view, nullptr);
     ctx->bindResourceBuffer(SOFTWARE_RELIGHT_BINDING_EXPOSURE_INPUT, DxvkBufferSlice(m_exposureBuffer));
     ctx->bindResourceView(SOFTWARE_RELIGHT_BINDING_IMAGE_OUTPUT, m_relitImage.view, nullptr);
@@ -952,9 +970,10 @@ namespace dxvk {
   void SoftwareLighting::endFrame() {
     m_camera.reset();
     m_isGameCamera = false;
-    if (!m_newGameLights.empty()) {
+    if (m_hasNewGameLights) {
       m_gameLights = std::move(m_newGameLights);
       m_newGameLights.clear();
+      m_hasNewGameLights = false;
     }
     m_newGameTriangles = 0;
     m_gameInstanceCount = 0;
